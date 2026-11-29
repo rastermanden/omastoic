@@ -13,8 +13,8 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 
 # The suite includes tests/qml.test.ts, which lints the manifest's QML entry
-# points when a host kit and qmllint are present and skips that check otherwise.
-bun test --timeout 30000 tests
+# points and runs Qt Quick interaction tests (failing closed in CI when Qt is missing).
+bun test --timeout 120000 tests
 
 shopt -s nullglob
 shell_scripts=(
