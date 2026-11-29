@@ -707,7 +707,7 @@ export function pgmToHalftoneBraille(input: string | ParsedPgm): string {
   if (isDarkBg) {
     // Use lower border quantiles (p50..p75) so uneven halos behind the head do not clip mid-tone faces.
     const upperSpread = Math.max(0, cropB75 - cropBMed);
-    const bgFloor = cropBMed + Math.max(14, Math.min(36, upperSpread * 0.7 + 14));
+    const bgFloor = cropBMed + Math.min(36, upperSpread * 0.7 + 14);
     const darkCap = Math.min(p03 + span * 0.45, Math.max(cropBMed + 38, otsu * 0.65));
     blackPt = Math.min(darkCap, Math.max(bgFloor, p03 + span * 0.12));
     whitePt = Math.max(blackPt + 24, p97);
@@ -1066,8 +1066,9 @@ async function runWithTimeout(
  * to grayscale ASCII PGM and routes continuous-tone photographs (detected by
  * `isPhotographicPgm`) through `pgmToHalftoneBraille` (head-and-shoulders
  * framing, local contrast sharpening, dark/light-background levels, soft corner
- * vignette, and Atkinson halftone dithering into `pbmToBraille`), while routing
- * line drawings and small canvases through `pgmToBraille` (auto-contrast, Otsu
+ * vignette, Atkinson halftone dithering into `pbmToBraille`, and common
+ * leading-blank column trimming via `trimLeadingBlankColumns`). Line drawings
+ * and small canvases route through `pgmToBraille` (auto-contrast, Otsu
  * thresholding, border-aware background suppression, and sparse/dead-pixel
  * filtering). When ImageMagick is absent, it falls back to
  * `omarchy-transcode-ascii`.
