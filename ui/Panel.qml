@@ -1982,7 +1982,7 @@ Item {
                 id: authorRow
                 required property var modelData
                 width: parent.width
-                implicitHeight: row.implicitHeight + Style.space(8)
+                implicitHeight: Math.max(row.implicitHeight, authorNameText.implicitHeight + authorMetaText.implicitHeight, customActions.implicitHeight) + Style.space(8)
                 radius: Style.cornerRadius
                 color: {
                   var on = root.selectedAuthors.indexOf(modelData.slug) !== -1
@@ -2033,6 +2033,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.max(0, parent.width - Style.space(32) - (customActions.visible ? customActions.implicitWidth : 0))
                     Text {
+                      id: authorNameText
                       width: parent.width
                       elide: Text.ElideRight
                       text: authorRow.modelData.name
@@ -2041,9 +2042,10 @@ Item {
                       font.pixelSize: Style.font.body
                     }
                     Text {
+                      id: authorMetaText
                       width: parent.width
                       elide: Text.ElideRight
-                      visible: authorRow.modelData.dates !== "" || root.hasDuplicateAuthorName(authorRow.modelData.name)
+                      visible: text !== ""
                       text: root.authorRowMeta(authorRow.modelData)
                       color: root.dates
                       font.family: Style.font.family
