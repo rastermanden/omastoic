@@ -260,6 +260,8 @@ test("transcodePortrait JSDoc documents the ImageMagick PGM pipeline and omarchy
   expect(doc).toContain("pgmToHalftoneBraille");
   expect(doc).toContain("isPhotographicPgm");
   expect(doc).toContain("Atkinson halftone");
+  expect(doc).toContain("leading-blank column trimming");
+  expect(doc).toContain("trimLeadingBlankColumns");
   expect(doc).toContain("omarchy-transcode-ascii");
   expect(doc).not.toContain("scripts/transcode.ts");
 });
@@ -1164,25 +1166,31 @@ test("pgmToHalftoneBraille keeps dark-background halo portraits detailed without
 });
 
 test("pgmToHalftoneBraille preserves both lit and shaded halves on chiaroscuro dark-background portraits", () => {
-  // Hume-class chiaroscuro portrait: dark backdrop (~24), bright left face (~185),
-  // shaded right cheek (~96), and distinct eye cutouts on both sides.
+  // Hume-class chiaroscuro portrait with a Locke-class side halo: dark backdrop (~24),
+  // bright left face (~185), shaded right cheek (~66..102), distinct eye cutouts on both sides,
+  // and a localized warm halo peeking into the left side border (driving border p85 up while p50..p75 stay dark).
   const chiaroscuroPgm = makePgm(136, 160, (x, y) => {
     const dx = x - 68;
     const dy = y - 56;
     if ((x - 56) ** 2 + (y - 50) ** 2 <= 14 || (x - 80) ** 2 + (y - 50) ** 2 <= 14) return 24;
     if ((dx * dx) / (28 * 28) + (dy * dy) / (36 * 36) <= 1) {
-      const sideShade = dx < 0 ? 190 - Math.abs(dx) * 1.4 : 148 - dx * 2.1;
-      return Math.max(78, Math.min(215, Math.round(sideShade - Math.abs(dy) * 0.7)));
+      const sideShade = dx < 0 ? 190 - Math.abs(dx) * 1.4 : 104 - dx * 1.2;
+      return Math.max(66, Math.min(215, Math.round(sideShade - Math.abs(dy) * 0.5)));
     }
     if (y >= 98 && Math.abs(dx) <= 44) return 110;
+    const haloDist = Math.hypot((x - 22) / 20, (y - 58) / 36);
+    if (haloDist < 1) return Math.round(24 + (1 - haloDist) * 58);
     return 24;
   });
 
+  expect(isPhotographicPgm(chiaroscuroPgm)).toBe(true);
   const art = pgmToHalftoneBraille(chiaroscuroPgm);
   const m = brailleMetrics(art);
   expect(m.rows).toBeLessThanOrEqual(PORTRAIT_ROWS);
   expect(m.cols).toBeLessThanOrEqual(PORTRAIT_COLS);
   expect(m.minLead).toBe(0);
+  expect(m.inkCols).toBeGreaterThanOrEqual(24);
+  expect(m.borderFillRate).toBeLessThan(0.2);
 
   const lines = art.split("\n");
   const faceRows = lines.slice(Math.floor(m.rows * 0.25), Math.ceil(m.rows * 0.7));
@@ -1194,11 +1202,48 @@ test("pgmToHalftoneBraille preserves both lit and shaded halves on chiaroscuro d
     for (let c = 0; c < chars.length; c++) {
       if ((chars[c]!.codePointAt(0) ?? 0) < 0x2801) continue;
       if (c < midCol) leftFaceInk += 1;
-      else rightFaceInk += 1;
+      else if (c > midCol) rightFaceInk += 1;
     }
   }
   expect(leftFaceInk).toBeGreaterThan(20);
   expect(rightFaceInk).toBeGreaterThan(20);
+  expect(lines[0]!.startsWith("⣿")).toBe(false);
+});
+
+test("pgmToHalftoneBraille preserves subtle shading on a gradient light wall without filling the backdrop", () => {
+  // Marble/pencil bust on a gently shaded gradient light wall (246 top-left -> 210 bottom-right):
+  // light-background gamma (0.88) keeps subtle mid-light facial shading visible while bgCeil
+  // keeps the gradient wall clean.
+  const lightWallPgm = makePgm(136, 160, (x, y) => {
+    const dx = x - 68;
+    const dy = y - 48;
+    const leftEye = (x - 60) ** 2 + (y - 44) ** 2 <= 6;
+    const rightEye = (x - 76) ** 2 + (y - 44) ** 2 <= 6;
+    const mouth = Math.abs(dx) <= 7 && Math.abs(y - 60) <= 2;
+    if (leftEye || rightEye || mouth) return 40;
+    if ((dx * dx) / (19 * 19) + (dy * dy) / (25 * 25) <= 1) {
+      return Math.max(145, Math.min(186, Math.round(182 - Math.hypot(dx, dy) * 0.9 - (dx > 0 ? dx * 0.55 : 0))));
+    }
+    if (y >= 76 && y <= 122) {
+      const shoulderW = 18 + Math.min(28, (y - 76) * 0.85);
+      if (Math.abs(dx) <= shoulderW) {
+        return Math.round(115 + (Math.abs(dx) / shoulderW) * 45);
+      }
+    }
+    return Math.round(246 - (x / 136) * 20 - (y / 160) * 16);
+  });
+
+  expect(isPhotographicPgm(lightWallPgm)).toBe(true);
+  const art = pgmToHalftoneBraille(lightWallPgm);
+  const m = brailleMetrics(art);
+  const lines = art.split("\n");
+  expect(m.rows).toBeLessThanOrEqual(PORTRAIT_ROWS);
+  expect(m.cols).toBeLessThanOrEqual(PORTRAIT_COLS);
+  expect(m.minLead).toBe(0);
+  expect(m.inkCols).toBeGreaterThanOrEqual(22);
+  expect(m.centerDotDensity).toBeGreaterThanOrEqual(0.31);
+  expect(m.centerDotDensity).toBeLessThanOrEqual(0.55);
+  expect(m.borderFillRate).toBeLessThan(0.18);
   expect(lines[0]!.startsWith("⣿")).toBe(false);
 });
 
