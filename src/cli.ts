@@ -613,12 +613,12 @@ WantedBy=default.target
 `;
 }
 
-async function removePrune(): Promise<void> {
+async function removePrune(): Promise<boolean> {
   if (owned.owns("prune-path", PRUNE_PATH)) await checkedSystemctl(["disable", "--now", "omastoic-prune.path"]);
-  owned.remove("prune-path", PRUNE_PATH);
-  owned.remove("prune-unit", PRUNE_UNIT);
+  const removedPath = owned.remove("prune-path", PRUNE_PATH);
+  const removedUnit = owned.remove("prune-unit", PRUNE_UNIT);
   owned.remove("prune-script", PRUNE_SCRIPT);
-  await checkedSystemctl(["daemon-reload"]);
+  return removedPath || removedUnit;
 }
 
 async function requireOmarchy(): Promise<number> {
@@ -741,12 +741,19 @@ async function install(): Promise<number> {
 async function uninstall(opts: { purge?: boolean } = {}): Promise<number> {
   await off();
 
-  owned.remove("unit", UNIT);
-  await checkedSystemctl(["daemon-reload"]);
+  let unitFilesRemoved = owned.remove("unit", UNIT);
+  if (unitFilesRemoved) atomicWrite(PENDING_RELOAD, "1\n");
   await removeMenuRows();
   unlinkLauncher();
   for (const [id, path] of completionFiles()) owned.remove(id, path);
-  await removePrune();
+  if (await removePrune()) {
+    if (!unitFilesRemoved) atomicWrite(PENDING_RELOAD, "1\n");
+    unitFilesRemoved = true;
+  }
+  if (unitFilesRemoved || existsSync(PENDING_RELOAD)) {
+    await checkedSystemctl(["daemon-reload"]);
+    rmSync(PENDING_RELOAD, { force: true });
+  }
 
   // restoreSlot already removed the backup when it put the old art back.
   // If the branding file changed, that backup has to stay.
@@ -2924,7 +2931,7 @@ async function panelApply(raw: string): Promise<number> {
         return 1;
       }
       const preRoster = await authors();
-      const allowed = [...preRoster.keys()].filter((slug) => slug !== checkedSlug.slug);
+      const allowed = [...preRoster.keys()];
       if ((value.authors as string[]).some((slug) => !allowed.includes(slug))) {
         console.error("omastoic: Unknown author. Pick a name from the list.");
         return 1;
@@ -2960,9 +2967,7 @@ async function panelApply(raw: string): Promise<number> {
 
     const allowedSlugs = preparedAuthor && !slugs.includes(preparedAuthor.validated.author.slug)
       ? [...slugs, preparedAuthor.validated.author.slug]
-      : pendingRemoveAuthorSlug
-        ? slugs.filter((slug) => slug !== pendingRemoveAuthorSlug)
-        : slugs;
+      : slugs;
 
     let requestedAuthors: string[] | undefined;
     if (Object.hasOwn(value, "authors")) {
@@ -2983,7 +2988,6 @@ async function panelApply(raw: string): Promise<number> {
     let authorMutated = false;
     let selectionTouched = false;
     let replaceRollback: (() => void) | null = null;
-    let removeRollback: (() => void) | null = null;
 
     if (preparedAuthor) {
       const created = await commitNewAuthor(preparedAuthor.validated, preparedAuthor.artText, true, "panel");
@@ -3025,7 +3029,9 @@ async function panelApply(raw: string): Promise<number> {
         next,
         bundled,
         true,
-        requestedAuthors !== undefined ? { authors: requestedAuthors } : undefined,
+        requestedAuthors !== undefined && !requestedAuthors.includes(pendingRemoveAuthorSlug)
+          ? { authors: requestedAuthors }
+          : undefined,
       );
       if (!removed.ok) {
         console.error(`omastoic: ${removed.error}`);
@@ -3033,7 +3039,6 @@ async function panelApply(raw: string): Promise<number> {
       }
       authorMutated = true;
       next = removed.nextSettings;
-      removeRollback = removed.rollback;
       if (removed.fallbackAuthor) {
         panelNotice = `Removed ${removed.author.name}. Rotation is now ${removed.fallbackAuthor.name}.`;
       }
@@ -3112,12 +3117,11 @@ async function panelApply(raw: string): Promise<number> {
 
     const after = compactSettings(next, slugs, catalog, custom.readable);
     const settingsChanged = JSON.stringify(savedBefore) !== JSON.stringify(after) || selectionTouched;
-    if (settingsChanged && (!pendingRemoveAuthorSlug || requestedAuthors !== undefined || Object.hasOwn(value, "interval"))) {
+    if (settingsChanged && !pendingRemoveAuthorSlug) {
       try {
         await saveSettings(next, slugs, catalog, custom.readable);
       } catch (error) {
         replaceRollback?.();
-        removeRollback?.();
         throw error;
       }
     }

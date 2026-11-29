@@ -823,3 +823,36 @@ test("setup retries pending daemon-reload and omastoic-prune.path restart after 
     s.cleanup();
   }
 });
+
+test("uninstall runs daemon-reload once after removing unit files and retries pending reload on failure", async () => {
+  const s = sandbox();
+  try {
+    expect((await s.cli(["setup", "--quiet"])).code).toBe(0);
+    s.put(join(s.home, "systemctl.log"), "");
+    expect((await s.cli(["uninstall"])).code).toBe(0);
+    const lines = s.log().trim().split("\n").filter(Boolean);
+    expect(lines).toEqual([
+      "--user disable --now omastoic.service",
+      "--user disable --now omastoic-prune.path",
+      "--user daemon-reload",
+    ]);
+
+    // Repeating uninstall after units are already gone makes no daemon-reload call.
+    s.put(join(s.home, "systemctl.log"), "");
+    expect((await s.cli(["uninstall"])).code).toBe(0);
+    expect(s.log()).not.toContain("daemon-reload");
+
+    // If daemon-reload fails after unit files are removed, retry still runs daemon-reload once.
+    s.put(join(s.plugin, "manifest.json"), JSON.stringify({ id: "io.github.rastermanden.omastoic" }));
+    expect((await s.cli(["setup", "--quiet"])).code).toBe(0);
+    s.put(join(s.home, "systemctl.log"), "");
+    const failed = await s.cli(["uninstall"], { SYSTEMCTL_FAIL: "daemon-reload" });
+    expect(failed.code).toBe(1);
+    s.put(join(s.home, "systemctl.log"), "");
+    expect((await s.cli(["uninstall"])).code).toBe(0);
+    const retryReloads = s.log().trim().split("\n").filter((line) => line.includes("daemon-reload"));
+    expect(retryReloads).toEqual(["--user daemon-reload"]);
+  } finally {
+    s.cleanup();
+  }
+});

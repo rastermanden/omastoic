@@ -1263,6 +1263,78 @@ test("panel state and panel apply replace and remove custom authors while protec
   } finally { s.cleanup(); }
 }, 30000);
 
+test("panel apply handles combined deselect and removeAuthor in one call with fallback and existing contracts", async () => {
+  const s = sandbox();
+  const pngA = join(s.home, "a.png");
+  writePortraitPng(pngA);
+  const addHierocles = () =>
+    s.cli(["panel", "apply", JSON.stringify({
+      authors: ["seneca", "hierocles"],
+      addAuthor: {
+        slug: "hierocles",
+        name: "Hierocles",
+        image: pngA,
+        citation: "Elements of Ethics",
+        text: "Draw the outer circles inward.",
+      },
+    })]);
+
+  try {
+    expect((await s.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
+    expect((await s.cli(["on"])).code).toBe(0);
+
+    // 1. Fast deselect of Seneca + Remove Hierocles in one panel apply falls back to Marcus Aurelius with notice and one restart.
+    expectOk(await addHierocles(), "seed seneca+hierocles");
+    s.put(join(s.home, "systemctl.log"), "");
+    const combined = await s.cli(["panel", "apply", JSON.stringify({
+      removeAuthor: "hierocles",
+      authors: ["hierocles"],
+      interval: 90,
+    })]);
+    expectOk(combined, "combined deselect+removeAuthor");
+    const stateAfterCombined = JSON.parse(combined.stdout);
+    expect(stateAfterCombined.settings).toEqual({ interval: 90, authors: ["marcus"] });
+    expect(stateAfterCombined.allAuthors).toBe(false);
+    expect(stateAfterCombined.notice).toBe("Removed Hierocles. Rotation is now Marcus Aurelius.");
+    expect(stateAfterCombined.authors.filter((entry: { selected: boolean }) => entry.selected).map((entry: { slug: string }) => entry.slug)).toEqual(["marcus"]);
+    expect(JSON.parse(readFileSync(join(s.config, "omastoic/config.json"), "utf8"))).toEqual({ interval: 90, authors: ["marcus"] });
+    const restarts = s.log().trim().split("\n").filter((line) => line.includes("restart omastoic.service"));
+    expect(restarts).toHaveLength(1);
+
+    // 2. Pre-removal list containing another author plus the removed author keeps the other author without fallback notice.
+    expectOk(await addHierocles(), "re-seed seneca+hierocles for partial list");
+    const partial = await s.cli(["panel", "apply", JSON.stringify({
+      removeAuthor: "hierocles",
+      authors: ["marcus", "hierocles"],
+    })]);
+    expectOk(partial, "combined partial authors+removeAuthor");
+    const stateAfterPartial = JSON.parse(partial.stdout);
+    expect(stateAfterPartial.settings.authors).toEqual(["marcus"]);
+    expect(stateAfterPartial.notice).toBeUndefined();
+
+    // 3. Explicit empty authors list with removeAuthor keeps the existing "empty list means all" contract.
+    expectOk(await addHierocles(), "re-seed seneca+hierocles for empty-list-means-all");
+    const allRemaining = await s.cli(["panel", "apply", JSON.stringify({
+      removeAuthor: "hierocles",
+      authors: [],
+    })]);
+    expectOk(allRemaining, "removeAuthor with empty authors list");
+    const stateAfterAll = JSON.parse(allRemaining.stdout);
+    expect(stateAfterAll.settings.authors).toBeUndefined();
+    expect(stateAfterAll.allAuthors).toBe(true);
+    expect(stateAfterAll.notice).toBeUndefined();
+
+    // 4. Unknown author alongside removeAuthor is still rejected cleanly.
+    expectOk(await addHierocles(), "re-seed seneca+hierocles for unknown author check");
+    const unknown = await s.cli(["panel", "apply", JSON.stringify({
+      removeAuthor: "hierocles",
+      authors: ["plato"],
+    })]);
+    expect(unknown.code).toBe(1);
+    expect(unknown.stderr).toContain("Unknown author");
+  } finally { s.cleanup(); }
+}, 30000);
+
 test("remove rollback on read-only art/ and replace rollback when config.json save fails", async () => {
   const s = sandbox();
   const pngA = join(s.home, "a.png");
