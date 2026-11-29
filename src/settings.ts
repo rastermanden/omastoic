@@ -132,6 +132,7 @@ export function applyQuoteFlags(
   roster: string[],
   catalog: QuoteChoice[],
   dropUnknownCustom = true,
+  errorRoster: string[] = roster,
 ): { ok: true; quotes?: Record<string, string[]> } | { ok: false; error: string } {
   let quotes = current ? Object.fromEntries(Object.entries(current).map(([author, ids]) => [author, [...ids]])) : undefined;
   for (const flag of flags) {
@@ -141,7 +142,12 @@ export function applyQuoteFlags(
       quotes = undefined;
       continue;
     }
-    if (!roster.includes(parsed.author)) return { ok: false, error: `unknown author — try: ${roster.join(", ")} (or all)` };
+    if (!roster.includes(parsed.author)) {
+      if (errorRoster.includes(parsed.author)) {
+        return { ok: false, error: `cannot filter quotes for "${parsed.author}" while removing it` };
+      }
+      return { ok: false, error: `unknown author — try: ${errorRoster.join(", ")} (or all)` };
+    }
     if (parsed.ids === "all") {
       if (quotes) {
         delete quotes[parsed.author];

@@ -2455,9 +2455,13 @@ async function configure(rest: string[]): Promise<number> {
         const remainingSlugs = slugs.filter((item) => item !== pendingRemoveAuthorSlug);
         const removeOverrides: RemoveAuthorOverrides = {};
         if (authorsFlag != null) {
-          const parsed = parseAuthorList(authorsFlag, remainingSlugs);
+          const parsed = parseAuthorList(authorsFlag, slugs);
           if (parsed == null) {
-            console.error(`omastoic: unknown author — try: ${remainingSlugs.join(", ")} (or all)`);
+            console.error(`omastoic: unknown author — try: ${slugs.join(", ")} (or all)`);
+            return 1;
+          }
+          if (parsed.includes(pendingRemoveAuthorSlug)) {
+            console.error(`omastoic: cannot select "${pendingRemoveAuthorSlug}" while removing it`);
             return 1;
           }
           removeOverrides.authors = parsed;
@@ -2466,7 +2470,7 @@ async function configure(rest: string[]): Promise<number> {
           const remainingCustom = indexCustom(customBook.quotes.filter((quote) => quote.author !== pendingRemoveAuthorSlug));
           const remainingCatalog = [...choicesOf(bundled), ...choicesOf(remainingCustom)];
           const remapped = remapCustomQuoteIds(next, customBook.quotes, remainingCustom, pendingRemoveAuthorSlug);
-          const checkedQuotes = applyQuoteFlags(remapped.quotes, quoteFlags, remainingSlugs, remainingCatalog, customBook.readable);
+          const checkedQuotes = applyQuoteFlags(remapped.quotes, quoteFlags, remainingSlugs, remainingCatalog, customBook.readable, slugs);
           if (!checkedQuotes.ok) {
             console.error(`omastoic: ${checkedQuotes.error}`);
             return 1;
