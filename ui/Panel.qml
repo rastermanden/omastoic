@@ -830,6 +830,7 @@ Item {
   }
 
   function applyNow() {
+    applyTimer.stop()
     if (!opened) return
     commitInterval()
     if (!selectedAuthors.length) {
@@ -1124,7 +1125,6 @@ Item {
       missingAuthorFields = []
       authorValidationError = false
       stopPendingPortraitPreview()
-      applyTimer.stop()
       pendingReplaceAuthor = patch
       applyNow()
       return
@@ -1173,7 +1173,6 @@ Item {
     missingAuthorFields = []
     authorValidationError = false
     stopPendingPortraitPreview()
-    applyTimer.stop()
     pendingAuthor = {
       slug: newAuthorSlug.trim(),
       name: newAuthorName.trim(),
@@ -1199,7 +1198,6 @@ Item {
     if (root.busy) return
     confirmRemoveAuthor = ""
     if (editingAuthorSlug === slug) closeAuthorForm()
-    applyTimer.stop()
     pendingRemoveAuthor = slug
     applyNow()
   }
