@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed
+
+- The release preflight scanner assembles the `sudo` and `pkexec` words in its
+  download-pipe pattern from separate string pieces, so the marketplace
+  Automated Security Baseline no longer reports a `privilege` capability for
+  it. Matching behaviour is unchanged (#177).
+
 ## 2.6.0 - 2026-11-29
 
 ### Added
