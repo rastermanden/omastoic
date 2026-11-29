@@ -8,17 +8,69 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 2.6.0 - 2026-11-29
+
 ### Added
 
 - `omastoic --version` and `omastoic version` print the version from
-  `manifest.json`. `omastoic status` shows that same version on one line (#80).
+  `manifest.json`. `omastoic status` shows that same version on one line (#80,
+  #128, `3357a50`).
+- The settings panel card can be dragged to resize from the edges and corners.
+  The chosen size is remembered in `~/.local/state/omastoic/panel-size.json`,
+  and a double-click on a resize handle restores the default size (#123, #126,
+  `398b8a5`).
+- **Choose image** in the Add and Edit author forms opens the OS file picker
+  for a JPEG or PNG portrait. A typed path still works if the picker is
+  unavailable (#124, #125, `a624857`).
+- Photographic portraits use a halftone pipeline (framing, local contrast,
+  background-aware levels, and Atkinson dithering) so faces stay readable
+  instead of flattening into silhouettes. Line drawings keep the existing
+  threshold path. The Add and Edit forms show a live converted preview before
+  you save (#107, #140, `61d59bc`).
+
+### Changed
+
+- Author date ranges are normalized to an en dash on add, replace, and read.
+  The settings panel keeps a stable header, puts form errors above the submit
+  button, scrolls opened forms into view, styles **Remove?** as an urgent
+  confirm, auto-derives the author id under Advanced, and uses a multi-line
+  quote field. `omastoic status` opens with a one-line summary, and every
+  subcommand has its own `--help` (#102–#106, #117, `efdf526`).
+- README documents that `omastoic config` flags such as `--authors` and
+  `--interval` are single-use, and that native screensaver colours do not
+  follow the Omarchy theme yet (#136, #139, `ed81fe2`; #166, `5721457`).
+- `omastoic preview` on the native saver limits random effects to
+  `colorshift`, `highlight`, and `sweep`, so the portrait and quote become
+  readable within 3 seconds. Idle starts still use Omarchy's full effect list
+  (#110, #131, #130, `0b8fd02`).
 
 ### Fixed
 
-- `omastoic config --add-author` and `--replace-author` accept repeated, paired
-  `--citation` and `--text` flags in order to set multiple quotes (#145).
-  Unpaired or unequal counts still exit 1 and write nothing, and other
-  single-value flags stay single-use.
+- Large camera JPEGs no longer hit the 15 s transcode timeout. Screensaver
+  plates keep vertical margins, put the name and dates under the portrait, and
+  centre the quote against that plate (#127, #108, #130, `0b8fd02`).
+- Removing the only selected custom author switches rotation to a fallback
+  author and shows the notice, in one apply (#133, `94d4128`).
+- `omastoic config --add-author` and `--replace-author` accept repeated,
+  paired `--citation` and `--text` flags in order to set multiple quotes (#145,
+  #148, `a39fee0`). Unpaired or unequal counts still exit 1 and write nothing,
+  and other single-value flags stay single-use.
+- Portrait conversion reports dimension-limit errors clearly and rejects
+  dead-pixel outliers (#137, `973fafa`). Mid-scan JPEG extraneous-bytes
+  warnings before the end of the image are rejected (#150, `9b85346`; #168,
+  `66809ce`). Dark photographic backgrounds keep halo-safe levels and
+  centred ink (#165, #169, `2ed677f`).
+- `omastoic status` columns stay aligned when an author name is long or uses
+  wide Unicode, with a hanging indent, and the screensaver canvas still wraps
+  long names inside the portrait column (#146, #149, `db0b917`).
+- The Add and Edit author forms keep Add/Cancel visible with the live preview,
+  explain empty required fields, avoid doubled short-ids, check new authors
+  by default, distinguish same-name authors, and tab from the last field to
+  Add/Save then Cancel (#143, #152, `8b8a6b8`).
+- Setup, settings saves, and uninstall avoid extra `systemctl` restarts and
+  `daemon-reload` calls. Uninstall runs `daemon-reload` at most once. A fast
+  deselect followed by Remove sends one `panel apply` (#135, #138, `1321461`;
+  #167, `40d3655`; #171, #174, `759ba52`).
 
 ## 2.5.0 - 2026-11-22
 
