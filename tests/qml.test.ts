@@ -1758,7 +1758,7 @@ Item {
       compare(panel.authorListHint, "Pick at least one author.")
       compare(panel.notice, "")
 
-      // Uncommitted untick before removing the remaining custom author flushes the untick first, then removes.
+      // Uncommitted untick before removing the remaining custom author sends one panel apply that carries both changes.
       compare(panel.adoptState(JSON.stringify({
         settings: { authors: ["seneca", "hierocles"], interval: 60 },
         portraitFont: 8,
@@ -1778,13 +1778,42 @@ Item {
       compare(removes.length, 1)
       mouseClick(removes[0])
       mouseClick(removes[0])
-      var flushPayload = JSON.parse(applyProc.command[applyProc.command.length - 1])
-      compare(flushPayload.authors.join(","), "hierocles")
-      compare(flushPayload.removeAuthor, undefined)
-      compare(panel.applyQueued, true)
+      var combinedPayload = JSON.parse(applyProc.command[applyProc.command.length - 1])
+      compare(combinedPayload.removeAuthor, "hierocles")
+      compare(combinedPayload.authors.join(","), "hierocles")
+      compare(panel.applyQueued, false)
 
       completeProcess(applyProc, 0, JSON.stringify({
-        settings: { authors: ["hierocles"], interval: 60 },
+        settings: { authors: ["marcus"], interval: 60 },
+        notice: fallbackNotice,
+        portraitFont: 8,
+        portraitLine: 11.2,
+        intervalApplied: true,
+        custom: [],
+        samples: [
+          { slug: "marcus", name: "Marcus Aurelius", dates: "AD 121 – 180", custom: false, portrait: "⣿", citation: "II.1", text: "Begin." },
+          { slug: "seneca", name: "Seneca", dates: "c. 4 BC – AD 65", custom: false, portrait: "⣿", citation: "Letters 1", text: "Claim yourself." },
+        ],
+      }), "", false)
+      wait(20)
+      compare(applyProc.running, false)
+      compare(panel.saving, false)
+      compare(panel.selectedAuthors.join(","), "marcus")
+      compare(panel.committedAuthors.join(","), "marcus")
+      compare(panel.preview.slug, "marcus")
+      compare(panel.notice, fallbackNotice)
+      compare(panel.rotationNotice, fallbackNotice)
+
+      // Untick guard still holds after the single-apply fallback.
+      panel.toggleAuthor("marcus")
+      wait(20)
+      compare(panel.selectedAuthors.join(","), "marcus")
+      compare(panel.authorListHint, "Pick at least one author.")
+      compare(panel.notice, "")
+
+      // Removing a selected author when another selected author remains keeps that other author and shows normal "Saved".
+      compare(panel.adoptState(JSON.stringify({
+        settings: { authors: ["marcus", "hierocles"], interval: 60 },
         portraitFont: 8,
         portraitLine: 11.2,
         intervalApplied: true,
@@ -1794,12 +1823,15 @@ Item {
           { slug: "seneca", name: "Seneca", dates: "c. 4 BC – AD 65", custom: false, portrait: "⣿", citation: "Letters 1", text: "Claim yourself." },
           { slug: "hierocles", name: "Hierocles", dates: "", custom: true, portrait: "⣿", citation: "Elements", text: "Circles." },
         ],
-      }), "", false)
-      var secondPayload = JSON.parse(applyProc.command[applyProc.command.length - 1])
-      compare(secondPayload.removeAuthor, "hierocles")
-      compare(secondPayload.authors, undefined)
-
-      // Removing a selected author when another selected author remains keeps that other author and shows normal "Saved".
+      })), true)
+      wait(20)
+      removes = removeButtons()
+      compare(removes.length, 1)
+      mouseClick(removes[0])
+      mouseClick(removes[0])
+      var keepOtherPayload = JSON.parse(applyProc.command[applyProc.command.length - 1])
+      compare(keepOtherPayload.removeAuthor, "hierocles")
+      compare(keepOtherPayload.authors, undefined)
       completeProcess(applyProc, 0, JSON.stringify({
         settings: { authors: ["marcus"], interval: 60 },
         portraitFont: 8,

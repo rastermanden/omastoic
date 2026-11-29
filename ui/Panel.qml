@@ -868,19 +868,15 @@ Item {
       let removeSlug = pendingRemoveAuthor
       let nextWithoutRemoved = selectedAuthors.filter(function(slug) { return slug !== removeSlug })
       let committedWithoutRemoved = committedAuthors.filter(function(slug) { return slug !== removeSlug })
+      payload.removeAuthor = removeSlug
       if (nextWithoutRemoved.length === 0 && committedWithoutRemoved.length > 0) {
         payload.authors = selectedAuthors
-        if (intervalApplied && interval !== committedInterval) payload.interval = interval
-        applyQueued = true
-      } else {
-        payload.removeAuthor = removeSlug
-        if (nextWithoutRemoved.length > 0 && nextWithoutRemoved.join(",") !== committedWithoutRemoved.join(",")) {
-          payload.authors = nextWithoutRemoved
-        }
-        if (intervalApplied && interval !== committedInterval) payload.interval = interval
-        pendingRemoveAuthor = ""
-        if (pendingRemove !== "" || pendingQuote) applyQueued = true
+      } else if (nextWithoutRemoved.length > 0 && nextWithoutRemoved.join(",") !== committedWithoutRemoved.join(",")) {
+        payload.authors = nextWithoutRemoved
       }
+      if (intervalApplied && interval !== committedInterval) payload.interval = interval
+      pendingRemoveAuthor = ""
+      if (pendingRemove !== "" || pendingQuote) applyQueued = true
     } else {
       payload.authors = selectedAuthors
       if (intervalApplied) payload.interval = interval

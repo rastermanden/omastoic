@@ -125,8 +125,10 @@ export class OwnedFiles {
     atomicWrite(this.record(id), digest(body));
     return changed;
   }
-  remove(id: string, path: string): void {
-    if (this.owns(id, path)) rmSync(path);
+  remove(id: string, path: string): boolean {
+    const removed = this.owns(id, path);
+    if (removed) rmSync(path);
     rmSync(this.record(id), { force: true });
+    return removed;
   }
 }
