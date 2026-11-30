@@ -14,10 +14,24 @@ import {
 } from "../scripts/check-qml.ts";
 
 function systemQtQmlDir(): string | null {
-  for (const dir of ["/usr/lib/qt6/qml", "/usr/lib/x86_64-linux-gnu/qt6/qml", "/usr/lib/aarch64-linux-gnu/qt6/qml"]) {
-    if (existsSync(join(dir, "QtQuick"))) return dir;
+  const dirs: string[] = [];
+  for (const key of ["QML_IMPORT_PATH", "QML2_IMPORT_PATH"] as const) {
+    const value = process.env[key];
+    if (value) dirs.push(...value.split(":").filter(Boolean));
   }
-  return null;
+  if (process.env.QT_ROOT_DIR) dirs.push(join(process.env.QT_ROOT_DIR, "qml"));
+  for (const bin of ["qtpaths6", "qtpaths", "/usr/lib/qt6/bin/qtpaths"]) {
+    const resolved = bin.startsWith("/") ? (existsSync(bin) ? bin : null) : Bun.which(bin);
+    if (!resolved) continue;
+    const out = Bun.spawnSync([resolved, "--query", "QT_INSTALL_QML"], { stdout: "pipe", stderr: "ignore" });
+    if (out.exitCode === 0) {
+      const qmlDir = out.stdout.toString().trim();
+      if (qmlDir) dirs.push(qmlDir);
+      break;
+    }
+  }
+  dirs.push("/usr/lib/qt6/qml", "/usr/lib/x86_64-linux-gnu/qt6/qml", "/usr/lib/aarch64-linux-gnu/qt6/qml");
+  return dirs.find((dir) => existsSync(join(dir, "QtQuick"))) ?? null;
 }
 
 test("requireQmlChecks fails closed in CI and honors OMASTOIC_REQUIRE_QML overrides", () => {
