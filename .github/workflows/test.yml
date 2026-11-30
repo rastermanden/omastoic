@@ -24,19 +24,33 @@ jobs:
             shell/Ui
             shell/plugins/menu
             default/omarchy
-      - name: Install ImageMagick and Qt6 QML tools
+      - name: Install ImageMagick, fonts, and Qt runtime libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             imagemagick \
-            qt6-declarative-dev-tools \
-            qml6-module-qtquick \
-            qml6-module-qtquick-window \
-            qml6-module-qtquick-controls \
-            qml6-module-qtquick-templates \
-            qml6-module-qtquick-layouts \
-            qml6-module-qttest \
-            fonts-dejavu-core
+            fonts-dejavu-core \
+            libgl1 \
+            libegl1 \
+            libfontconfig1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libdbus-1-3 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libx11-xcb1
+      - name: Install Qt 6.12
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: "6.12.0"
+          cache: true
       - name: Verify
         env:
           OMARCHY_TEST_ROOT: ${{ github.workspace }}/.host
