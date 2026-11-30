@@ -162,7 +162,7 @@ test("CI workflow installs Qt QML tools, checks out the host shell kit, and requ
   const workflow = readFileSync(join(root, ".github/workflows/test.yml"), "utf8");
   expect(workflow).toContain("shell/Commons");
   expect(workflow).toContain("shell/Ui");
-  expect(workflow).toContain("qt6-declarative-dev-tools");
-  expect(workflow).toContain("qml6-module-qttest");
+  expect(workflow).toContain("jurplel/install-qt-action@");
+  expect(workflow).toContain('version: "6.12.0"');
   expect(workflow).toContain('OMASTOIC_REQUIRE_QML: "1"');
 });
