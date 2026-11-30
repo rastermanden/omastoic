@@ -1649,7 +1649,7 @@ async function commitRemoveAuthor(
   quiet = false,
   overrides?: RemoveAuthorOverrides,
 ): Promise<
-  | { ok: true; author: Author; nextSettings: Settings; settingsSaved: boolean; fallbackAuthor: Author | null; rollback: () => void }
+  | { ok: true; author: Author; nextSettings: Settings; fallbackAuthor: Author | null }
   | { ok: false; error: string }
 > {
   const checkedSlug = await checkEditableCustomSlug(rawSlug, "removed");
@@ -1800,7 +1800,7 @@ async function commitRemoveAuthor(
       console.log(`→ ${removedAuthor.name} was the only selected author. Rotation is now ${fallbackAuthor.name}.`);
     }
   }
-  return { ok: true, author: removedAuthor, nextSettings, settingsSaved: settingsNeedsSave, fallbackAuthor, rollback };
+  return { ok: true, author: removedAuthor, nextSettings, fallbackAuthor };
 }
 
 async function promptCustomQuote(io: ConfigIo): Promise<PromptedQuote> {
@@ -2335,7 +2335,6 @@ async function configure(rest: string[]): Promise<number> {
     let authorChanged = false;
     let selectionTouched = false;
     let replaceRollback: (() => void) | null = null;
-    let removeRollback: (() => void) | null = null;
 
     if (interactive) {
       const io: ConfigIo = configIo(plain);
@@ -2484,7 +2483,6 @@ async function configure(rest: string[]): Promise<number> {
         }
         authorChanged = true;
         next = removed.nextSettings;
-        removeRollback = removed.rollback;
         roster = await authors();
         slugs = [...roster.keys()];
         customBook = await indexedCustom();
@@ -2495,7 +2493,6 @@ async function configure(rest: string[]): Promise<number> {
         const parsed = parseAuthorList(authorsFlag, slugs);
         if (parsed == null) {
           replaceRollback?.();
-          removeRollback?.();
           console.error(`omastoic: unknown author — try: ${slugs.join(", ")} (or all)`);
           return 1;
         }
@@ -2505,7 +2502,6 @@ async function configure(rest: string[]): Promise<number> {
         const applied = applyQuoteFlags(next.quotes, quoteFlags, slugs, catalog, customBook.readable);
         if (!applied.ok) {
           replaceRollback?.();
-          removeRollback?.();
           console.error(`omastoic: ${applied.error}`);
           return 1;
         }
@@ -2549,7 +2545,6 @@ async function configure(rest: string[]): Promise<number> {
         await saveSettings(next, slugs, catalog, customBook.readable);
       } catch (error) {
         replaceRollback?.();
-        removeRollback?.();
         throw error;
       }
     }

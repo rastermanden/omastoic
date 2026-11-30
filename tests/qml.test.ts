@@ -2910,6 +2910,99 @@ Item {
       compare(panel.saving, false)
       compare(findProcessFor("apply"), null)
     }
+
+    function test_quote_actions_cancel_pending_apply_timer() {
+      seedPanel()
+      var existingApply = findProcessFor("apply")
+      if (existingApply) existingApply.command = []
+
+      function stateWith(authors, customQuotes) {
+        return JSON.stringify({
+          settings: { authors: authors, interval: 60 },
+          portraitFont: 8,
+          portraitLine: 11.2,
+          intervalApplied: true,
+          custom: customQuotes,
+          samples: [
+            { slug: "marcus", name: "Marcus Aurelius", dates: "121–180", custom: false, portrait: "⣿", citation: "II.1", text: "Begin." },
+            { slug: "musonius", name: "Musonius Rufus", dates: "c. 30–100", custom: true, portrait: "⣿", citation: "VI", text: "Train." },
+            { slug: "hierocles", name: "Hierocles", dates: "", custom: true, portrait: "⣿", citation: "Elem", text: "Circles." },
+          ],
+        })
+      }
+
+      // 1. addQuote stops a pending applyTimer so no extra apply runs ~300 ms later.
+      var addQuoteBtn = findOne(panel, function(item) { return item.label === "Add your own quote" && item.visible })
+      verify(addQuoteBtn !== null)
+      mouseClick(addQuoteBtn)
+      waitForRendering(panel)
+
+      var qCite = findOne(panel, function(item) { return item.objectName === "quoteCitationField" && item.visible })
+      var qText = findOne(panel, function(item) { return item.objectName === "quoteTextField" && item.visible })
+      var qSubmitBtn = findOne(panel, function(item) { return item.label === "Add quote" && item.visible })
+      verify(qCite && qText && qSubmitBtn)
+      qCite.text = "Meditations IV.1"
+      qText.text = "Inward power."
+      panel.reveal(qSubmitBtn)
+      waitForRendering(panel)
+
+      panel.toggleAuthor("musonius")
+      compare(panel.selectedAuthors.join(","), "marcus,hierocles")
+      mouseClick(qSubmitBtn)
+
+      var applyProc = findProcessFor("apply")
+      verify(applyProc !== null && applyProc.running === true)
+      var addPayload = JSON.parse(applyProc.command[applyProc.command.length - 1])
+      compare(addPayload.authors.join(","), "marcus,hierocles")
+      compare(addPayload.addQuote.citation, "Meditations IV.1")
+
+      completeProcess(applyProc, 0, stateWith(
+        ["marcus", "hierocles"],
+        [{ id: "c01", author: "marcus", name: "Marcus Aurelius", citation: "Meditations IV.1", text: "Inward power." }],
+      ), "", false)
+      wait(10)
+      compare(applyProc.running, false)
+      compare(panel.saving, false)
+      applyProc.command = []
+
+      wait(400)
+      compare(applyProc.running, false)
+      compare(panel.saving, false)
+      compare(panel.applyQueued, false)
+      compare(findProcessFor("apply"), null)
+
+      // 2. removeQuote stops a pending applyTimer so no extra apply runs ~300 ms later.
+      panel.listOpen = true
+      waitForRendering(panel)
+      var removeQuoteBtn = findOne(panel, function(item) {
+        return item.label === "Remove" && item.hasOwnProperty("keepsRemoveConfirm") && !item.keepsRemoveConfirm && item.visible
+      })
+      verify(removeQuoteBtn !== null)
+      panel.reveal(removeQuoteBtn)
+      waitForRendering(panel)
+
+      panel.toggleAuthor("musonius")
+      compare(panel.selectedAuthors.join(","), "marcus,musonius,hierocles")
+      mouseClick(removeQuoteBtn)
+
+      applyProc = findProcessFor("apply")
+      verify(applyProc !== null && applyProc.running === true)
+      var removePayload = JSON.parse(applyProc.command[applyProc.command.length - 1])
+      compare(removePayload.authors.join(","), "marcus,musonius,hierocles")
+      compare(removePayload.removeQuote, "c01")
+
+      completeProcess(applyProc, 0, stateWith(["marcus", "musonius", "hierocles"], []), "", false)
+      wait(10)
+      compare(applyProc.running, false)
+      compare(panel.saving, false)
+      applyProc.command = []
+
+      wait(400)
+      compare(applyProc.running, false)
+      compare(panel.saving, false)
+      compare(panel.applyQueued, false)
+      compare(findProcessFor("apply"), null)
+    }
   }
 }
 `,
@@ -2925,7 +3018,7 @@ Item {
     );
     const combined = `${run.stdout.toString()}\n${run.stderr.toString()}`;
     expect(run.exitCode, combined).toBe(0);
-    expect(combined, combined).toContain("19 passed, 0 failed");
+    expect(combined, combined).toContain("20 passed, 0 failed");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
