@@ -2502,3 +2502,66 @@ test("config --add-author and --replace-author accept repeated paired --citation
     expect(readFileSync(configPath, "utf8")).toBe(configBeforeFail);
   } finally { s.cleanup(); }
 }, 30000);
+
+test("failed --remove-author and --replace-author keep the custom author and name it in unknown-author try lists", async () => {
+  const s = sandbox();
+  const pngPath = join(s.home, "musonius.png");
+  writePortraitPng(pngPath);
+
+  try {
+    expectOk(await s.cli([
+      "config",
+      "--add-author", "musonius",
+      "--name", "Musonius Rufus",
+      "--dates", "c. AD 30 – 100",
+      "--image", pngPath,
+      "--citation", "Lectures VI",
+      "--text", "Train both soul and body.",
+    ]), "add musonius");
+
+    const authorsPath = join(s.config, "omastoic/authors.tsv");
+    const quotesPath = join(s.config, "omastoic/quotes.tsv");
+    const artPath = join(s.config, "omastoic/art/musonius.txt");
+    const configPath = join(s.config, "omastoic/config.json");
+    const authorsBefore = readFileSync(authorsPath, "utf8");
+    const quotesBefore = readFileSync(quotesPath, "utf8");
+    const artBefore = readFileSync(artPath, "utf8");
+    const expectedRoster = "marcus, seneca, epictetus, zeno, cleanthes, chrysippus, musonius";
+
+    const assertIntact = (label: string) => {
+      expect(readFileSync(authorsPath, "utf8"), `${label} authors.tsv`).toBe(authorsBefore);
+      expect(readFileSync(quotesPath, "utf8"), `${label} quotes.tsv`).toBe(quotesBefore);
+      expect(readFileSync(artPath, "utf8"), `${label} art`).toBe(artBefore);
+      expect(existsSync(configPath), `${label} config.json`).toBe(false);
+    };
+
+    const removeBadQuotes = await s.cli(["config", "--remove-author", "musonius", "--quotes", "bogus=q01"]);
+    expect(removeBadQuotes.code).toBe(1);
+    expect(removeBadQuotes.stderr).toContain(`unknown author — try: ${expectedRoster} (or all)`);
+    assertIntact("remove with invalid --quotes");
+
+    const removeBadAuthors = await s.cli(["config", "--remove-author", "musonius", "--authors", "bogus"]);
+    expect(removeBadAuthors.code).toBe(1);
+    expect(removeBadAuthors.stderr).toContain(`unknown author — try: ${expectedRoster} (or all)`);
+    assertIntact("remove with invalid --authors");
+
+    const removeSelfQuotes = await s.cli(["config", "--remove-author", "musonius", "--quotes", "musonius=c01"]);
+    expect(removeSelfQuotes.code).toBe(1);
+    expect(removeSelfQuotes.stderr).toContain('cannot filter quotes for "musonius" while removing it');
+    expect(removeSelfQuotes.stderr).not.toContain("unknown author");
+    assertIntact("remove targeting removed author in --quotes");
+
+    const removeSelfAuthors = await s.cli(["config", "--remove-author", "musonius", "--authors", "musonius"]);
+    expect(removeSelfAuthors.code).toBe(1);
+    expect(removeSelfAuthors.stderr).toContain('cannot select "musonius" while removing it');
+    expect(removeSelfAuthors.stderr).not.toContain("unknown author");
+    assertIntact("remove targeting removed author in --authors");
+
+    const replaceBadQuotes = await s.cli([
+      "config", "--replace-author", "musonius", "--dates", "c. AD 25 – 95", "--quotes", "bogus=q01",
+    ]);
+    expect(replaceBadQuotes.code).toBe(1);
+    expect(replaceBadQuotes.stderr).toContain(`unknown author — try: ${expectedRoster} (or all)`);
+    assertIntact("replace with invalid --quotes");
+  } finally { s.cleanup(); }
+}, 30000);

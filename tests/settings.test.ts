@@ -92,6 +92,15 @@ test("quote flags merge per Stoic and a full set is the default", () => {
   expect(restored).toEqual({ ok: true, quotes: { seneca: [] } });
   expect(applyQuoteFlags(undefined, ["marcus=q99"], roster, catalog).ok).toBe(false);
   expect(applyQuoteFlags(undefined, ["plato=q01"], roster, catalog).ok).toBe(false);
+  const currentRoster = [...roster, "musonius"];
+  expect(applyQuoteFlags(undefined, ["bogus=q01"], roster, catalog, true, currentRoster)).toEqual({
+    ok: false,
+    error: `unknown author — try: ${currentRoster.join(", ")} (or all)`,
+  });
+  expect(applyQuoteFlags(undefined, ["musonius=c01"], roster, catalog, true, currentRoster)).toEqual({
+    ok: false,
+    error: 'cannot filter quotes for "musonius" while removing it',
+  });
 });
 
 test("compact quote settings omit unrestricted Stoics", () => {
