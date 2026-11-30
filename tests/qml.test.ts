@@ -2,7 +2,14 @@ import { test, expect } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { check, failuresIn, lintableSource, root } from "../scripts/check-qml.ts";
+import { check, failuresIn, lintableSource, requireQmlChecks, root } from "../scripts/check-qml.ts";
+
+function handleQmlSkip(label: string, reason: string): void {
+  if (requireQmlChecks()) {
+    throw new Error(`${label} cannot be skipped when QML checks are required: ${reason}`);
+  }
+  console.log(`skipping ${label}: ${reason}`);
+}
 
 // The panel's path comes from the manifest, so moving the entry point (it
 // lives in ui/ - see docs/QUICKSHELL-UI.md) cannot leave these tests reading a
@@ -293,7 +300,7 @@ test("real qmllint allows Style and Commons.Color but fails unqualified access i
 
     const kitResult = check([kitOnly]);
     if (kitResult.skipped) {
-      console.log(`skipping real qmllint unqualified check: ${kitResult.skipped}`);
+      handleQmlSkip("real qmllint unqualified check", kitResult.skipped);
       return;
     }
     expect(kitResult.failures).toEqual([]);
@@ -332,7 +339,7 @@ test("real qmllint allows Style and Commons.Color but fails unqualified access i
 test("the plugin's QML entry points compile against the host kit", () => {
   const result = check();
   if (result.skipped) {
-    console.log(`skipping the QML compile check: ${result.skipped}`);
+    handleQmlSkip("the QML compile check", result.skipped);
     return;
   }
   expect(result.failures).toEqual([]);
@@ -402,7 +409,7 @@ function qmlTestRunner(): string | null {
 test("clicking blank space inside scroller, controls, or another row cancels Remove? while second press removes", () => {
   const runner = qmlTestRunner();
   if (!runner) {
-    console.log("skipping Qt Quick Remove? interaction test: qmltestrunner is not installed");
+    handleQmlSkip("Qt Quick Remove? interaction test", "qmltestrunner is not installed");
     return;
   }
 
@@ -2962,7 +2969,7 @@ test("the panel exposes visible resize handles, min/max clamps, and size persist
 test("dragging edges and corners resizes, clamps, reflows, persists, and keeps dismiss working", () => {
   const runner = qmlTestRunner();
   if (!runner) {
-    console.log("skipping Qt Quick resize interaction test: qmltestrunner is not installed");
+    handleQmlSkip("Qt Quick resize interaction test", "qmltestrunner is not installed");
     return;
   }
 

@@ -5,8 +5,9 @@
 // which only exists inside the shell process. `qmllint` has no such prefix, so
 // this copies each checked file, rewrites `import qs.X` to `import X`, points
 // the import path at the host shell (`/usr/share/omarchy/shell`, or
-// `$OMARCHY_TEST_ROOT/shell`) and lints the copy. QtQuick and Quickshell
-// themselves come from the system QML import path.
+// `$OMARCHY_TEST_ROOT/shell`) and lints the copy. QtQuick comes from the
+// system QML import path; Quickshell comes from the system path when installed
+// and falls back to minimal .qmltypes stubs on hosts without Quickshell (CI).
 //
 // Only problems that mean the file itself is wrong fail the check: a syntax
 // error, an unresolved type, a bad import, or an unqualified access outside
@@ -14,10 +15,18 @@
 // QtObjects that qmllint cannot see into, so `missing-property` warnings and
 // `unqualified` warnings on `Style` or `Commons.Color` are reported, not fatal.
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 export const root = join(import.meta.dir, "..");
+
+/** True when missing Qt/QML tooling must fail instead of skipping (always true in CI). */
+export function requireQmlChecks(env: NodeJS.ProcessEnv = process.env): boolean {
+  const explicit = env.OMASTOIC_REQUIRE_QML;
+  if (explicit === "1" || explicit === "true") return true;
+  if (explicit === "0" || explicit === "false") return false;
+  return Boolean(env.CI && env.CI !== "0" && env.CI !== "false");
+}
 
 /** Every QML file the manifest declares, as absolute paths. */
 export function entryPoints(): string[] {
@@ -30,6 +39,7 @@ export function hostShell(): string | null {
   const candidate = join(process.env.OMARCHY_TEST_ROOT ?? "/usr/share/omarchy", "shell");
   try {
     readdirSync(join(candidate, "Ui"));
+    readdirSync(join(candidate, "Commons"));
     return candidate;
   } catch {
     return null;
@@ -40,6 +50,184 @@ export function qmllint(): string | null {
   const onPath = Bun.which("qmllint");
   if (onPath) return onPath;
   return existsSync("/usr/lib/qt6/bin/qmllint") ? "/usr/lib/qt6/bin/qmllint" : null;
+}
+
+/** True when the real Quickshell QML module is available on the system import path. */
+export function hasSystemQuickshell(): boolean {
+  const dirs: string[] = [];
+  for (const key of ["QML_IMPORT_PATH", "QML2_IMPORT_PATH"] as const) {
+    const value = process.env[key];
+    if (value) dirs.push(...value.split(":").filter(Boolean));
+  }
+  for (const bin of ["qtpaths6", "/usr/lib/qt6/bin/qtpaths"]) {
+    const resolved = bin.startsWith("/") ? (existsSync(bin) ? bin : null) : Bun.which(bin);
+    if (!resolved) continue;
+    const out = Bun.spawnSync([resolved, "--query", "QT_INSTALL_QML"], { stdout: "pipe", stderr: "ignore" });
+    if (out.exitCode === 0) {
+      const qmlDir = out.stdout.toString().trim();
+      if (qmlDir) dirs.push(qmlDir);
+      break;
+    }
+  }
+  dirs.push("/usr/lib/qt6/qml", "/usr/lib/x86_64-linux-gnu/qt6/qml", "/usr/lib/aarch64-linux-gnu/qt6/qml");
+  return dirs.some((dir) => existsSync(join(dir, "Quickshell", "qmldir")));
+}
+
+/** Minimal Quickshell type metadata for linting on hosts without Quickshell installed. */
+export function writeQuickshellStubs(dir: string): void {
+  const write = (rel: string, content: string) => {
+    const full = join(dir, rel);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, content);
+  };
+
+  write("Quickshell/qmldir", "module Quickshell\ntypeinfo quickshell.qmltypes\ndepends QtQuick\n");
+  write(
+    "Quickshell/quickshell.qmltypes",
+    `import QtQuick.tooling 1.2
+Module {
+  Component {
+    name: "Quickshell"
+    accessSemantics: "reference"
+    prototype: "QObject"
+    exports: ["Quickshell/Quickshell 1.0"]
+    isCreatable: false
+    isSingleton: true
+    exportMetaObjectRevisions: [256]
+    Method {
+      name: "execDetached"
+      Parameter { name: "command"; type: "QVariant" }
+    }
+    Method {
+      name: "env"
+      type: "QString"
+      Parameter { name: "name"; type: "QString" }
+    }
+  }
+  Component {
+    name: "ExclusionMode"
+    accessSemantics: "none"
+    exports: ["Quickshell/ExclusionMode 1.0"]
+    isCreatable: false
+    exportMetaObjectRevisions: [256]
+    Enum {
+      name: "Enum"
+      values: ["Normal", "Ignore", "Auto"]
+    }
+  }
+}
+`,
+  );
+
+  write("Quickshell/Io/qmldir", "module Quickshell.Io\ntypeinfo quickshell-io.qmltypes\ndepends QtQuick\n");
+  write(
+    "Quickshell/Io/quickshell-io.qmltypes",
+    `import QtQuick.tooling 1.2
+Module {
+  Component {
+    name: "Process"
+    accessSemantics: "reference"
+    prototype: "QObject"
+    exports: ["Quickshell.Io/Process 1.0"]
+    exportMetaObjectRevisions: [256]
+    Property { name: "command"; type: "QVariant" }
+    Property { name: "running"; type: "bool"; notify: "runningChanged" }
+    Property { name: "stdinEnabled"; type: "bool" }
+    Property { name: "stdout"; type: "QObject"; isPointer: true }
+    Property { name: "stderr"; type: "QObject"; isPointer: true }
+    Signal { name: "runningChanged" }
+    Signal { name: "exited"; Parameter { name: "exitCode"; type: "int" } }
+    Method { name: "write"; Parameter { name: "data"; type: "QString" } }
+  }
+  Component {
+    name: "StdioCollector"
+    accessSemantics: "reference"
+    prototype: "QObject"
+    exports: ["Quickshell.Io/StdioCollector 1.0"]
+    exportMetaObjectRevisions: [256]
+    Property { name: "waitForEnd"; type: "bool" }
+    Property { name: "text"; type: "QString" }
+    Signal { name: "streamFinished" }
+  }
+  Component {
+    name: "FileView"
+    accessSemantics: "reference"
+    prototype: "QObject"
+    exports: ["Quickshell.Io/FileView 1.0"]
+    exportMetaObjectRevisions: [256]
+    Property { name: "path"; type: "QString" }
+    Property { name: "watchChanges"; type: "bool" }
+    Property { name: "printErrors"; type: "bool" }
+    Signal { name: "fileChanged" }
+  }
+}
+`,
+  );
+
+  write(
+    "Quickshell/Wayland/qmldir",
+    "module Quickshell.Wayland\ntypeinfo quickshell-wayland.qmltypes\ndepends QtQuick\ndepends Quickshell\n",
+  );
+  write(
+    "Quickshell/Wayland/quickshell-wayland.qmltypes",
+    `import QtQuick.tooling 1.2
+Module {
+  Component {
+    name: "PanelAnchors"
+    accessSemantics: "value"
+    Property { name: "top"; type: "bool" }
+    Property { name: "bottom"; type: "bool" }
+    Property { name: "left"; type: "bool" }
+    Property { name: "right"; type: "bool" }
+  }
+  Component {
+    name: "PanelWindow"
+    accessSemantics: "reference"
+    defaultProperty: "data"
+    prototype: "QQuickItem"
+    exports: ["Quickshell.Wayland/PanelWindow 1.0"]
+    exportMetaObjectRevisions: [256]
+    Property { name: "color"; type: "QColor" }
+    Property { name: "exclusionMode"; type: "ExclusionMode::Enum" }
+    Property { name: "anchors"; type: "PanelAnchors" }
+  }
+  Component {
+    name: "WlrLayer"
+    accessSemantics: "none"
+    exports: ["Quickshell.Wayland/WlrLayer 1.0"]
+    isCreatable: false
+    exportMetaObjectRevisions: [256]
+    Enum {
+      name: "Enum"
+      values: ["Background", "Bottom", "Top", "Overlay"]
+    }
+  }
+  Component {
+    name: "WlrKeyboardFocus"
+    accessSemantics: "none"
+    exports: ["Quickshell.Wayland/WlrKeyboardFocus 1.0"]
+    isCreatable: false
+    exportMetaObjectRevisions: [256]
+    Enum {
+      name: "Enum"
+      values: ["None", "Exclusive", "OnDemand"]
+    }
+  }
+  Component {
+    name: "WlrLayershell"
+    accessSemantics: "reference"
+    prototype: "QObject"
+    exports: ["Quickshell.Wayland/WlrLayershell 1.0"]
+    isCreatable: false
+    exportMetaObjectRevisions: [256]
+    attachedType: "WlrLayershell"
+    Property { name: "namespace"; type: "QString" }
+    Property { name: "layer"; type: "WlrLayer::Enum" }
+    Property { name: "keyboardFocus"; type: "WlrKeyboardFocus::Enum" }
+  }
+}
+`,
+  );
 }
 
 /** `import qs.Ui` / `import qs.Commons as Commons` → a plain directory import. */
@@ -158,7 +346,13 @@ export function check(paths?: string[]): { skipped?: string; code: number; outpu
     }
     // Use `--json -` so Qt 6.12's text printer cannot silently drop earlier
     // warnings in long QML files, then format into standard qmllint lines.
-    const linted = Bun.spawnSync([lint, "-I", host, "--json", "-", ...copies], { stdout: "pipe", stderr: "pipe" });
+    const importArgs = ["-I", host];
+    if (!hasSystemQuickshell()) {
+      const stubs = join(scratch, "quickshell-stubs");
+      writeQuickshellStubs(stubs);
+      importArgs.push("-I", stubs);
+    }
+    const linted = Bun.spawnSync([lint, ...importArgs, "--json", "-", ...copies], { stdout: "pipe", stderr: "pipe" });
     const stdout = linted.stdout.toString().trim();
     const stderr = linted.stderr.toString().trim();
     let output = [stdout, stderr].filter(Boolean).join("\n");
@@ -179,6 +373,10 @@ export function check(paths?: string[]): { skipped?: string; code: number; outpu
 if (import.meta.main) {
   const result = check();
   if (result.skipped) {
+    if (requireQmlChecks()) {
+      console.error(`qml: required check skipped — ${result.skipped}`);
+      process.exit(1);
+    }
     console.log(`qml: skipped — ${result.skipped}`);
   } else {
     if (result.output) console.log(result.output);
