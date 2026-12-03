@@ -4087,44 +4087,81 @@ Item {
       var scrollCue = findOne(panel, function(item) { return item.objectName === "scrollCue" })
       var scrollThumb = findOne(panel, function(item) { return item.objectName === "scrollThumb" })
       verify(card && scroller && scrollCue && scrollThumb)
+      scroller.contentY = 0
+      waitForRendering(panel)
 
-      // When all content fits, the scroll cue stays hidden.
-      verify(scroller.contentHeight <= scroller.height + 1)
+      // When all content fits at default auto size, the scroll cue stays hidden.
+      verify(
+        scroller.contentHeight <= scroller.height + 1,
+        "expected auto size to fit: contentHeight=" + scroller.contentHeight + " scrollerHeight=" + scroller.height + " cardHeight=" + card.height
+      )
       compare(scrollCue.visible, false)
 
       // At compact sizes (400x420 and 400x320), content overflows and the themed scroll cue appears in the right gutter.
       panel.userWidth = 400
       panel.userHeight = 420
       waitForRendering(panel)
-      verify(scroller.contentHeight > scroller.height + 1)
+      verify(
+        scroller.contentHeight > scroller.height + 1,
+        "expected 400x420 overflow: contentHeight=" + scroller.contentHeight + " scrollerHeight=" + scroller.height
+      )
       compare(scrollCue.visible, true)
-      verify(scrollThumb.height >= 24 && scrollThumb.height < scrollCue.height)
+      verify(
+        scrollThumb.height >= 24 && scrollThumb.height < scrollCue.height,
+        "unexpected thumbHeight=" + scrollThumb.height + " scrollCueHeight=" + scrollCue.height
+      )
       var cueInCard = scrollCue.mapToItem(card, 0, 0)
       var scrollerInCard = scroller.mapToItem(card, 0, 0)
-      verify(cueInCard.x >= scrollerInCard.x + scroller.width)
-      verify(cueInCard.x + scrollCue.width <= card.width)
+      verify(cueInCard.x >= scrollerInCard.x + scroller.width, "scrollCue overlaps scroller: cueX=" + cueInCard.x + " scrollerRight=" + (scrollerInCard.x + scroller.width))
+      verify(cueInCard.x + scrollCue.width <= card.width, "scrollCue clips card edge: cueRight=" + (cueInCard.x + scrollCue.width) + " cardWidth=" + card.width)
 
+      // Track click below the thumb and thumb dragging both scroll within bounds without resizeRight stealing input.
       var thumbYTop = scrollThumb.y
-      scroller.contentY = scroller.contentHeight - scroller.height
+      var maxScroll = scroller.contentHeight - scroller.height
+      var trackPt = scrollCue.mapToItem(harness, scrollCue.width / 2, scrollCue.height - 6)
+      mouseClick(harness, trackPt.x, trackPt.y, Qt.LeftButton)
       waitForRendering(panel)
-      verify(scrollThumb.y > thumbYTop)
-      verify(scrollThumb.y + scrollThumb.height <= scrollCue.height + 0.5)
+      verify(scroller.contentY > 0 && scroller.contentY <= maxScroll + 0.5, "track click did not scroll in bounds: contentY=" + scroller.contentY + " maxScroll=" + maxScroll)
+      verify(scrollThumb.y > thumbYTop, "thumb did not move after track click: thumbY=" + scrollThumb.y + " top=" + thumbYTop)
+      verify(scrollThumb.y + scrollThumb.height <= scrollCue.height + 0.5, "thumb overflowed track: bottom=" + (scrollThumb.y + scrollThumb.height) + " cueHeight=" + scrollCue.height)
+
+      var contentYBeforeDrag = scroller.contentY
+      var thumbDragStart = scrollThumb.mapToItem(harness, scrollThumb.width / 2, scrollThumb.height / 2)
+      mousePress(harness, thumbDragStart.x, thumbDragStart.y, Qt.LeftButton)
+      mouseMove(harness, thumbDragStart.x, thumbDragStart.y - 60, -1, Qt.LeftButton)
+      mouseRelease(harness, thumbDragStart.x, thumbDragStart.y - 60, Qt.LeftButton)
+      waitForRendering(panel)
+      verify(scroller.contentY < contentYBeforeDrag && scroller.contentY >= 0, "thumb drag up did not scroll in bounds: contentY=" + scroller.contentY + " before=" + contentYBeforeDrag)
+
+      scroller.contentY = maxScroll
+      waitForRendering(panel)
+      verify(scrollThumb.y > thumbYTop, "thumb did not move to bottom: thumbY=" + scrollThumb.y + " top=" + thumbYTop)
+      verify(scrollThumb.y + scrollThumb.height <= scrollCue.height + 0.5, "thumb overflowed bottom: bottom=" + (scrollThumb.y + scrollThumb.height) + " cueHeight=" + scrollCue.height)
 
       panel.userWidth = 400
       panel.userHeight = 320
       waitForRendering(panel)
-      verify(scroller.contentHeight > scroller.height + 1)
+      verify(
+        scroller.contentHeight > scroller.height + 1,
+        "expected 400x320 overflow: contentHeight=" + scroller.contentHeight + " scrollerHeight=" + scroller.height
+      )
       compare(scrollCue.visible, true)
 
-      // Resizing back to a height where everything fits hides the scroll cue again.
+      // Resizing back to an explicit height where all 6 uniform-height author rows fit hides the scroll cue again.
+      var fitHeight = panel.maxCardHeight(harness.height)
       panel.userWidth = 640
-      panel.userHeight = 720
+      panel.userHeight = fitHeight
       waitForRendering(panel)
-      verify(scroller.contentHeight <= scroller.height + 1)
+      compare(card.height, fitHeight)
+      verify(
+        scroller.contentHeight <= scroller.height + 1,
+        "expected resized panel to fit: contentHeight=" + scroller.contentHeight + " scrollerHeight=" + scroller.height + " cardHeight=" + card.height
+      )
       compare(scrollCue.visible, false)
 
       panel.userWidth = 0
       panel.userHeight = 0
+      scroller.contentY = 0
       waitForRendering(panel)
     }
 
