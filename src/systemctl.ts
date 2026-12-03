@@ -188,7 +188,10 @@ export function systemdDirEscapesRealUser(
   const sameHome = !homeCanon || homeCanon === realHome;
   const configCanon = canonicalPath(trimmed);
   const realConfig = canonicalPath(join(passwdHome, ".config"));
-  if (sameHome && configCanon === realConfig) return false;
+  const defaultRecorded = readRecordedConfigRoot(join(passwdHome, ".local/state/omastoic"));
+  if (sameHome && (configCanon === realConfig || (defaultRecorded && configCanon === defaultRecorded))) {
+    return false;
+  }
 
   const realSystemdRoots = realUserSystemdRoots(passwdHome);
   const probes = [
@@ -228,14 +231,58 @@ function effectiveEnvPaths(env: Record<string, string | undefined>) {
   return { envHome, envConfig, effectiveConfig, effectiveState, effectiveData };
 }
 
-function readRecordedConfigRoot(stateDir: string): string | null {
+function readRecordedRoot(stateDir: string, filename: string): string | null {
   if (!stateDir) return null;
   try {
-    const raw = readFileSync(join(stateDir, "config.root"), "utf8").trim();
+    const raw = readFileSync(join(stateDir, filename), "utf8").trim();
     return raw ? canonicalPath(raw) : null;
   } catch {
     return null;
   }
+}
+
+function readRecordedConfigRoot(stateDir: string): string | null {
+  return readRecordedRoot(stateDir, "config.root");
+}
+
+function readRecordedDataRoot(stateDir: string): string | null {
+  return readRecordedRoot(stateDir, "data.root");
+}
+
+function shellJsonMentionsOmastoic(shellJsonPath: string): boolean {
+  if (!existsSync(shellJsonPath)) return false;
+  let text: string;
+  try {
+    text = readFileSync(shellJsonPath, "utf8");
+  } catch {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(text) as { plugins?: unknown } | null;
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.plugins)) {
+      return parsed.plugins.some((entry) => {
+        if (typeof entry === "string") {
+          return entry === "io.github.rastermanden.omastoic" || entry === "omastoic";
+        }
+        if (entry && typeof entry === "object") {
+          const id = (entry as { id?: unknown }).id;
+          return id === "io.github.rastermanden.omastoic" || id === "omastoic";
+        }
+        return false;
+      });
+    }
+  } catch {
+    // Malformed or transient shell.json: fall back to text check so a mention is not missed.
+  }
+  return text.includes("io.github.rastermanden.omastoic") || /"omastoic"/.test(text);
+}
+
+function hasCompletionArtifacts(dataDir: string): boolean {
+  if (!dataDir) return false;
+  return (
+    pathPresent(join(dataDir, "bash-completion/completions/omastoic")) ||
+    pathPresent(join(dataDir, "fish/vendor_completions.d/omastoic.fish"))
+  );
 }
 
 function hasInstallationState(stateDir: string): boolean {
@@ -291,11 +338,16 @@ export function installationBoundaryViolation(ctx: BoundaryContext): string | nu
   }
 
   const recordedConfig = readRecordedConfigRoot(effectiveState);
+  const recordedData = readRecordedDataRoot(effectiveState);
   const configCanon = effectiveConfig ? canonicalPath(effectiveConfig) : "";
+  const dataCanon = effectiveData ? canonicalPath(effectiveData) : "";
 
   if (!passwdHome) {
     if (recordedConfig && configCanon && recordedConfig !== configCanon) {
       return "refusing to modify state owned by a different XDG_CONFIG_HOME";
+    }
+    if (recordedData && dataCanon && recordedData !== dataCanon) {
+      return "refusing to modify state owned by a different XDG_DATA_HOME";
     }
     return null;
   }
@@ -317,6 +369,9 @@ export function installationBoundaryViolation(ctx: BoundaryContext): string | nu
     if (recordedConfig && configCanon && recordedConfig !== configCanon) {
       return "refusing to modify state owned by a different XDG_CONFIG_HOME";
     }
+    if (recordedData && dataCanon && recordedData !== dataCanon) {
+      return "refusing to modify state owned by a different XDG_DATA_HOME";
+    }
     return null;
   }
 
@@ -337,38 +392,76 @@ export function installationBoundaryViolation(ctx: BoundaryContext): string | nu
   if (recordedConfig && recordedConfig !== configCanon) {
     return "refusing to modify real user state owned by a different XDG_CONFIG_HOME";
   }
+  if (recordedData && recordedData !== dataCanon) {
+    return "refusing to modify real user state owned by a different XDG_DATA_HOME";
+  }
 
   const defaultRealConfig = canonicalPath(join(realHome, ".config"));
   const defaultRealState = canonicalPath(join(realHome, ".local/state/omastoic"));
   const defaultRealData = canonicalPath(join(realHome, ".local/share"));
   const stateCanon = canonicalPath(effectiveState);
-  const dataCanon = canonicalPath(effectiveData);
-  const nonDefaultPaths = configCanon !== defaultRealConfig || stateCanon !== defaultRealState || dataCanon !== defaultRealData;
+  const nonDefaultConfig = configCanon !== defaultRealConfig;
+  const nonDefaultState = stateCanon !== defaultRealState;
+  const nonDefaultData = dataCanon !== defaultRealData;
 
-  if (nonDefaultPaths) {
+  if (nonDefaultConfig || nonDefaultState || nonDefaultData) {
     const defaultRecordedConfig = readRecordedConfigRoot(defaultRealState);
+    const defaultRecordedData = readRecordedDataRoot(defaultRealState);
     if (defaultRecordedConfig && defaultRecordedConfig !== configCanon) {
       return "refusing to modify real user installation owned by a different XDG_CONFIG_HOME";
     }
-    if (stateCanon !== defaultRealState && hasInstallationState(defaultRealState)) {
-      return "refusing to split XDG_STATE_HOME from an existing real user installation";
+    if (defaultRecordedData && defaultRecordedData !== dataCanon) {
+      return "refusing to modify real user installation owned by a different XDG_DATA_HOME";
     }
-    const defaultConfigOrStateEvidence =
-      hasInstallationState(defaultRealState) ||
-      SYSTEMD_UNIT_FILES.some((file) => pathPresent(join(defaultRealConfig, "systemd/user", file))) ||
+    const defaultHasState = hasInstallationState(defaultRealState);
+    const defaultUnitsExist = SYSTEMD_UNIT_FILES.some((file) =>
+      pathPresent(join(defaultRealConfig, "systemd/user", file)),
+    );
+    const defaultConfigEvidence =
+      defaultUnitsExist ||
       pathPresent(join(defaultRealConfig, "omarchy/plugins/io.github.rastermanden.omastoic")) ||
       pathPresent(join(defaultRealConfig, "omarchy/plugins/omastoic")) ||
-      pathPresent(join(defaultRealConfig, "omarchy/shell.json"));
-    if (defaultConfigOrStateEvidence && defaultRecordedConfig !== configCanon) {
-      return "refusing to modify real user installation from non-default XDG directories";
+      shellJsonMentionsOmastoic(join(defaultRealConfig, "omarchy/shell.json"));
+    const defaultDataEvidence = hasCompletionArtifacts(defaultRealData);
+
+    if (nonDefaultState) {
+      if (defaultHasState) {
+        return "refusing to split XDG_STATE_HOME from an existing real user installation";
+      }
+      if (defaultUnitsExist && recordedConfig !== configCanon) {
+        return "refusing to split XDG_STATE_HOME from existing real user systemd units";
+      }
     }
+
+    if (nonDefaultConfig) {
+      if ((defaultHasState || defaultConfigEvidence) && defaultRecordedConfig !== configCanon) {
+        return "refusing to modify real user installation from a non-default XDG_CONFIG_HOME";
+      }
+      if (defaultDataEvidence && defaultRecordedConfig !== configCanon && recordedConfig !== configCanon) {
+        return "refusing to modify real user installation from an unrecorded XDG_CONFIG_HOME";
+      }
+    }
+
+    if (nonDefaultData) {
+      if ((defaultDataEvidence || defaultHasState || defaultUnitsExist) && recordedData !== dataCanon) {
+        return "refusing to modify real user installation from a non-default XDG_DATA_HOME";
+      }
+      if (!recordedData && ctx.requireExistingOwner && !hasCompletionArtifacts(dataCanon)) {
+        return "refusing cleanup for an unrecorded non-default XDG_DATA_HOME under the real user HOME";
+      }
+    }
+
     const homeLauncherOrPruneExists =
       pathPresent(join(realHome, ".local/bin/omastoic")) ||
       pathPresent(join(realHome, ".local/lib/omastoic/prune.sh"));
-    if (homeLauncherOrPruneExists && recordedConfig !== configCanon) {
+    if (
+      homeLauncherOrPruneExists &&
+      (recordedConfig !== configCanon || (nonDefaultData && recordedData !== dataCanon))
+    ) {
       return "refusing to overwrite real user launcher or prune script from an unrecorded XDG configuration";
     }
-    if (!recordedConfig && configCanon !== defaultRealConfig) {
+
+    if (!recordedConfig && nonDefaultConfig) {
       const configHasUnit = existsSync(join(configCanon, "systemd/user/omastoic.service"));
       if (hasInstallationState(effectiveState) && !configHasUnit) {
         return "refusing to modify existing real user installation from a different XDG_CONFIG_HOME";

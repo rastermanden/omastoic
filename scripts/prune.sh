@@ -95,18 +95,46 @@ dbus_unix_path() {
   return 1
 }
 
-read_recorded_config_root() {
-  local state_dir="$1" raw
-  [[ -n $state_dir && -f "$state_dir/config.root" ]] || return 1
-  raw=$(trim_env "$(< "$state_dir/config.root")")
+read_recorded_root() {
+  local state_dir="$1" filename="$2" raw
+  [[ -n $state_dir && -f "$state_dir/$filename" ]] || return 1
+  raw=$(trim_env "$(< "$state_dir/$filename")")
   [[ -n $raw ]] || return 1
   canonical_path "$raw"
+}
+
+read_recorded_config_root() {
+  read_recorded_root "$1" "config.root"
+}
+
+read_recorded_data_root() {
+  read_recorded_root "$1" "data.root"
+}
+
+shell_json_mentions_omastoic() {
+  local shell_json="$1"
+  [[ -f $shell_json ]] || return 1
+  if command -v jq >/dev/null 2>&1; then
+    if jq -e 'type == "object" and ((.plugins // null) | type == "array")' "$shell_json" >/dev/null 2>&1; then
+      jq -e 'any(.plugins[]?; (. == "io.github.rastermanden.omastoic" or . == "omastoic") or (type == "object" and (.id == "io.github.rastermanden.omastoic" or .id == "omastoic")))' "$shell_json" >/dev/null 2>&1
+      return $?
+    fi
+  fi
+  grep -Fq 'io.github.rastermanden.omastoic' "$shell_json" 2>/dev/null \
+    || grep -Fq '"omastoic"' "$shell_json" 2>/dev/null
+}
+
+has_completion_artifacts() {
+  local data_dir="$1"
+  [[ -n $data_dir ]] || return 1
+  [[ -e "$data_dir/bash-completion/completions/omastoic" || -L "$data_dir/bash-completion/completions/omastoic" \
+    || -e "$data_dir/fish/vendor_completions.d/omastoic.fish" || -L "$data_dir/fish/vendor_completions.d/omastoic.fish" ]]
 }
 
 systemd_dir_escapes_real_user() {
   local effective_config="$1" pw_home="$2" env_home="${3:-}"
   [[ -n $effective_config && -n $pw_home ]] || return 1
-  local real_home home_canon="" same_home=1 config_canon real_config
+  local real_home home_canon="" same_home=1 config_canon real_config default_recorded=""
   real_home=$(canonical_path "$pw_home")
   if [[ -n $env_home ]]; then
     home_canon=$(canonical_path "$env_home")
@@ -116,14 +144,13 @@ systemd_dir_escapes_real_user() {
   fi
   config_canon=$(canonical_path "$effective_config")
   real_config=$(canonical_path "$pw_home/.config")
-  if [[ $same_home -eq 1 && $config_canon == "$real_config" ]]; then
+  default_recorded=$(read_recorded_config_root "$pw_home/.local/state/omastoic" || true)
+  if [[ $same_home -eq 1 && ( $config_canon == "$real_config" || ( -n $default_recorded && $config_canon == "$default_recorded" ) ) ]]; then
     return 1
   fi
   local -a real_roots=()
   real_roots+=("$(canonical_path "$pw_home/.config/systemd")")
   real_roots+=("$(canonical_path "$pw_home/.config/systemd/user")")
-  local default_recorded=""
-  default_recorded=$(read_recorded_config_root "$pw_home/.local/state/omastoic" || true)
   if [[ -n $default_recorded ]]; then
     real_roots+=("$(canonical_path "$default_recorded/systemd")")
     real_roots+=("$(canonical_path "$default_recorded/systemd/user")")
@@ -205,15 +232,23 @@ installation_boundary_violation() {
     return 0
   fi
 
-  local recorded_config="" config_canon=""
+  local recorded_config="" recorded_data="" config_canon="" data_canon=""
   recorded_config=$(read_recorded_config_root "$eff_state" || true)
+  recorded_data=$(read_recorded_data_root "$eff_state" || true)
   if [[ -n $eff_config ]]; then
     config_canon=$(canonical_path "$eff_config")
+  fi
+  if [[ -n $eff_data ]]; then
+    data_canon=$(canonical_path "$eff_data")
   fi
 
   if [[ -z $pw_home ]]; then
     if [[ -n $recorded_config && -n $config_canon && $recorded_config != "$config_canon" ]]; then
       printf '%s' "refusing to modify state owned by a different XDG_CONFIG_HOME"
+      return 0
+    fi
+    if [[ -n $recorded_data && -n $data_canon && $recorded_data != "$data_canon" ]]; then
+      printf '%s' "refusing to modify state owned by a different XDG_DATA_HOME"
       return 0
     fi
     return 1
@@ -245,6 +280,10 @@ installation_boundary_violation() {
       printf '%s' "refusing to modify state owned by a different XDG_CONFIG_HOME"
       return 0
     fi
+    if [[ -n $recorded_data && -n $data_canon && $recorded_data != "$data_canon" ]]; then
+      printf '%s' "refusing to modify state owned by a different XDG_DATA_HOME"
+      return 0
+    fi
     return 1
   fi
 
@@ -268,44 +307,93 @@ installation_boundary_violation() {
     printf '%s' "refusing to modify real user state owned by a different XDG_CONFIG_HOME"
     return 0
   fi
+  if [[ -n $recorded_data && $recorded_data != "$data_canon" ]]; then
+    printf '%s' "refusing to modify real user state owned by a different XDG_DATA_HOME"
+    return 0
+  fi
 
-  local default_real_config default_real_state default_real_data state_canon data_canon
+  local default_real_config default_real_state default_real_data state_canon
   default_real_config=$(canonical_path "$real_home/.config")
   default_real_state=$(canonical_path "$real_home/.local/state/omastoic")
   default_real_data=$(canonical_path "$real_home/.local/share")
   state_canon=$(canonical_path "$eff_state")
-  data_canon=$(canonical_path "$eff_data")
-  if [[ $config_canon != "$default_real_config" || $state_canon != "$default_real_state" || $data_canon != "$default_real_data" ]]; then
-    local default_recorded=""
+  local non_default_config=0 non_default_state=0 non_default_data=0
+  [[ $config_canon != "$default_real_config" ]] && non_default_config=1
+  [[ $state_canon != "$default_real_state" ]] && non_default_state=1
+  [[ $data_canon != "$default_real_data" ]] && non_default_data=1
+
+  if [[ $non_default_config -eq 1 || $non_default_state -eq 1 || $non_default_data -eq 1 ]]; then
+    local default_recorded="" default_recorded_data=""
     default_recorded=$(read_recorded_config_root "$default_real_state" || true)
+    default_recorded_data=$(read_recorded_data_root "$default_real_state" || true)
     if [[ -n $default_recorded && $default_recorded != "$config_canon" ]]; then
       printf '%s' "refusing to modify real user installation owned by a different XDG_CONFIG_HOME"
       return 0
     fi
-    if [[ $state_canon != "$default_real_state" ]] && has_installation_state "$default_real_state"; then
-      printf '%s' "refusing to split XDG_STATE_HOME from an existing real user installation"
+    if [[ -n $default_recorded_data && $default_recorded_data != "$data_canon" ]]; then
+      printf '%s' "refusing to modify real user installation owned by a different XDG_DATA_HOME"
       return 0
     fi
-    local default_evidence=0
-    if has_installation_state "$default_real_state" \
-      || [[ -e "$default_real_config/systemd/user/omastoic.service" || -L "$default_real_config/systemd/user/omastoic.service" ]] \
-      || [[ -e "$default_real_config/systemd/user/omastoic-prune.service" || -L "$default_real_config/systemd/user/omastoic-prune.service" ]] \
-      || [[ -e "$default_real_config/systemd/user/omastoic-prune.path" || -L "$default_real_config/systemd/user/omastoic-prune.path" ]] \
+    local default_has_state=0 default_units=0 default_config_evidence=0 default_data_evidence=0
+    if has_installation_state "$default_real_state"; then
+      default_has_state=1
+    fi
+    if [[ -e "$default_real_config/systemd/user/omastoic.service" || -L "$default_real_config/systemd/user/omastoic.service" \
+      || -e "$default_real_config/systemd/user/omastoic-prune.service" || -L "$default_real_config/systemd/user/omastoic-prune.service" \
+      || -e "$default_real_config/systemd/user/omastoic-prune.path" || -L "$default_real_config/systemd/user/omastoic-prune.path" ]]; then
+      default_units=1
+    fi
+    if [[ $default_units -eq 1 ]] \
       || [[ -e "$default_real_config/omarchy/plugins/io.github.rastermanden.omastoic" || -L "$default_real_config/omarchy/plugins/io.github.rastermanden.omastoic" ]] \
       || [[ -e "$default_real_config/omarchy/plugins/omastoic" || -L "$default_real_config/omarchy/plugins/omastoic" ]] \
-      || [[ -e "$default_real_config/omarchy/shell.json" || -L "$default_real_config/omarchy/shell.json" ]]; then
-      default_evidence=1
+      || shell_json_mentions_omastoic "$default_real_config/omarchy/shell.json"; then
+      default_config_evidence=1
     fi
-    if [[ $default_evidence -eq 1 && $default_recorded != "$config_canon" ]]; then
-      printf '%s' "refusing to modify real user installation from non-default XDG directories"
-      return 0
+    if has_completion_artifacts "$default_real_data"; then
+      default_data_evidence=1
     fi
-    if [[ -e "$real_home/.local/bin/omastoic" || -L "$real_home/.local/bin/omastoic" || -e "$real_home/.local/lib/omastoic/prune.sh" || -L "$real_home/.local/lib/omastoic/prune.sh" ]] \
-      && [[ $recorded_config != "$config_canon" ]]; then
-      printf '%s' "refusing to overwrite real user launcher or prune script from an unrecorded XDG configuration"
-      return 0
+
+    if [[ $non_default_state -eq 1 ]]; then
+      if [[ $default_has_state -eq 1 ]]; then
+        printf '%s' "refusing to split XDG_STATE_HOME from an existing real user installation"
+        return 0
+      fi
+      if [[ $default_units -eq 1 && $recorded_config != "$config_canon" ]]; then
+        printf '%s' "refusing to split XDG_STATE_HOME from existing real user systemd units"
+        return 0
+      fi
     fi
-    if [[ -z $recorded_config && $config_canon != "$default_real_config" ]]; then
+
+    if [[ $non_default_config -eq 1 ]]; then
+      if [[ ( $default_has_state -eq 1 || $default_config_evidence -eq 1 ) && $default_recorded != "$config_canon" ]]; then
+        printf '%s' "refusing to modify real user installation from a non-default XDG_CONFIG_HOME"
+        return 0
+      fi
+      if [[ $default_data_evidence -eq 1 && $default_recorded != "$config_canon" && $recorded_config != "$config_canon" ]]; then
+        printf '%s' "refusing to modify real user installation from an unrecorded XDG_CONFIG_HOME"
+        return 0
+      fi
+    fi
+
+    if [[ $non_default_data -eq 1 ]]; then
+      if [[ ( $default_data_evidence -eq 1 || $default_has_state -eq 1 || $default_units -eq 1 ) && $recorded_data != "$data_canon" ]]; then
+        printf '%s' "refusing to modify real user installation from a non-default XDG_DATA_HOME"
+        return 0
+      fi
+      if [[ -z $recorded_data && $require_owner -eq 1 ]] && ! has_completion_artifacts "$data_canon"; then
+        printf '%s' "refusing cleanup for an unrecorded non-default XDG_DATA_HOME under the real user HOME"
+        return 0
+      fi
+    fi
+
+    if [[ -e "$real_home/.local/bin/omastoic" || -L "$real_home/.local/bin/omastoic" || -e "$real_home/.local/lib/omastoic/prune.sh" || -L "$real_home/.local/lib/omastoic/prune.sh" ]]; then
+      if [[ $recorded_config != "$config_canon" || ( $non_default_data -eq 1 && $recorded_data != "$data_canon" ) ]]; then
+        printf '%s' "refusing to overwrite real user launcher or prune script from an unrecorded XDG configuration"
+        return 0
+      fi
+    fi
+
+    if [[ -z $recorded_config && $non_default_config -eq 1 ]]; then
       local config_has_unit=0
       if [[ -e "$config_canon/systemd/user/omastoic.service" ]]; then
         config_has_unit=1

@@ -118,6 +118,7 @@ const PANEL_SIZE_FILE = join(STATE, "panel-size.json");
 const PENDING_RELOAD = join(STATE, "pending-daemon-reload");
 const PENDING_PRUNE_RESTART = join(STATE, "pending-prune-restart");
 const CONFIG_ROOT_FILE = join(STATE, "config.root");
+const DATA_ROOT_FILE = join(STATE, "data.root");
 
 async function bundledBook(): Promise<BundledQuote[]> {
   return indexBundled(parseQuotes(await Bun.file(join(ROOT, "data/quotes.tsv")).text()));
@@ -676,6 +677,7 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
   for (const [id, path, body, legacy] of artifacts) owned.check(id, path, body, legacy);
   try {
     atomicWrite(CONFIG_ROOT_FILE, `${canonicalPath(CONFIG_HOME)}\n`);
+    atomicWrite(DATA_ROOT_FILE, `${canonicalPath(DATA_HOME)}\n`);
     linkLauncher();
     let unitFilesChanged = false;
     let unitChanged = false;
