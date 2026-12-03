@@ -1,5 +1,5 @@
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export type SystemctlContext = {
   env: Record<string, string | undefined>;
@@ -65,12 +65,121 @@ export function readPasswdHomedir(uid: number | undefined = process.getuid?.()):
   return null;
 }
 
-function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
+const MAX_SYMLINK_HOPS = 40;
+
+function canonicalPath(inputPath: string): string {
+  const abs = resolve(inputPath);
+  const parts = abs.split("/").filter(Boolean);
+  let current = "/";
+  let hops = 0;
+  let i = 0;
+  while (i < parts.length) {
+    const segment = parts[i]!;
+    if (segment === ".") {
+      i++;
+      continue;
+    }
+    if (segment === "..") {
+      current = dirname(current);
+      i++;
+      continue;
+    }
+    const next = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(next);
+    } catch {
+      current = next;
+      i++;
+      continue;
+    }
+    if (stat.isSymbolicLink() && hops < MAX_SYMLINK_HOPS) {
+      hops++;
+      let target: string;
+      try {
+        target = readlinkSync(next);
+      } catch {
+        current = next;
+        i++;
+        continue;
+      }
+      const targetParts = target.split("/").filter(Boolean);
+      const remaining = parts.slice(i + 1);
+      if (isAbsolute(target)) {
+        current = "/";
+      }
+      parts.splice(0, parts.length, ...targetParts, ...remaining);
+      i = 0;
+      continue;
+    }
+    current = next;
+    i++;
   }
+  return current;
+}
+
+export function isPathInside(candidate: string, parent: string): boolean {
+  const c = canonicalPath(candidate);
+  const p = canonicalPath(parent);
+  return c === p || c.startsWith(p === "/" ? "/" : `${p}/`);
+}
+
+function isTempPath(path: string, env: Record<string, string | undefined>, passwdHome: string | null): boolean {
+  const roots = ["/tmp", "/var/tmp"];
+  const envTmp = env.TMPDIR?.trim();
+  if (envTmp && envTmp !== "/" && (!passwdHome || !isPathInside(passwdHome, envTmp))) {
+    roots.push(envTmp);
+  }
+  return roots.some((dir) => isPathInside(path, dir));
+}
+
+export function dbusUnixPath(address: string | undefined): string | null {
+  if (!address) return null;
+  for (const entry of address.split(";")) {
+    const trimmed = entry.trim();
+    if (!trimmed.startsWith("unix:")) continue;
+    for (const param of trimmed.slice(5).split(",")) {
+      if (!param.startsWith("path=")) continue;
+      const raw = param.slice(5).trim();
+      if (!raw) continue;
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return null;
+}
+
+export function systemdDirEscapesRealUser(
+  envConfig: string | undefined,
+  passwdHome: string | null,
+  envHome?: string,
+): boolean {
+  const trimmed = envConfig?.trim();
+  if (!trimmed || !passwdHome) return false;
+  const realConfig = join(passwdHome, ".config");
+  const sameHome = !envHome?.trim() || canonicalPath(envHome.trim()) === canonicalPath(passwdHome);
+  if (sameHome && canonicalPath(trimmed) === canonicalPath(realConfig)) return false;
+  const realSystemd = join(realConfig, "systemd");
+  for (const probe of [
+    join(trimmed, "systemd"),
+    join(trimmed, "systemd/user"),
+    join(trimmed, "systemd/user/omastoic.service"),
+  ]) {
+    let present = existsSync(probe);
+    if (!present) {
+      try {
+        lstatSync(probe);
+        present = true;
+      } catch {
+        present = false;
+      }
+    }
+    if (present && isPathInside(probe, realSystemd)) return true;
+  }
+  return false;
 }
 
 export function shouldSkipSystemctl(ctx: SystemctlContext): boolean {
@@ -87,6 +196,24 @@ export function shouldSkipSystemctl(ctx: SystemctlContext): boolean {
   if (!envHome) return true;
   if (ctx.passwdHome && canonicalPath(envHome) !== canonicalPath(ctx.passwdHome)) {
     return true;
+  }
+  const envConfig = ctx.env.XDG_CONFIG_HOME?.trim();
+  const effectiveConfig = envConfig || join(envHome, ".config");
+  if (envConfig && isTempPath(envConfig, ctx.env, ctx.passwdHome) && (!ctx.passwdHome || !isPathInside(envConfig, ctx.passwdHome))) {
+    return true;
+  }
+  if (systemdDirEscapesRealUser(effectiveConfig, ctx.passwdHome, envHome)) {
+    return true;
+  }
+  const envRuntime = ctx.env.XDG_RUNTIME_DIR?.trim();
+  if (envRuntime) {
+    if (isTempPath(envRuntime, ctx.env, ctx.passwdHome)) {
+      return true;
+    }
+    const busPath = dbusUnixPath(ctx.env.DBUS_SESSION_BUS_ADDRESS);
+    if (busPath && !isPathInside(busPath, envRuntime) && isPathInside(busPath, "/run/user")) {
+      return true;
+    }
   }
   return false;
 }

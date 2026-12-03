@@ -59,6 +59,9 @@ jobs:
           export HOME="$RUNNER_TEMP/omastoic-home"
           export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
           export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/omastoic-runtime"
           export TMPDIR="$RUNNER_TEMP/omastoic-tmp"
-          mkdir -p "$HOME" "$TMPDIR"
+          unset DBUS_SESSION_BUS_ADDRESS
+          mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
           bun run verify

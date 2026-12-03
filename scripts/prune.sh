@@ -9,6 +9,187 @@ PLUGIN_DIR="$CONFIG/omarchy/plugins/io.github.rastermanden.omastoic"
 LEGACY_DIR="$CONFIG/omarchy/plugins/omastoic"
 SHELL_CONFIG="$CONFIG/omarchy/shell.json"
 
+trim_env() {
+  local s="${1:-}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+is_truthy_env() {
+  case "$(trim_env "${1:-}")" in
+    ""|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+is_system_binary() {
+  case "$1" in
+    /usr/*|/bin/*|/sbin/*|/run/current-system/*|/nix/store/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+passwd_home() {
+  local uid line="" home=""
+  uid=$(id -u)
+  if command -v getent >/dev/null 2>&1; then
+    line=$(getent passwd "$uid" 2>/dev/null || true)
+    if [[ -n $line ]]; then
+      IFS=: read -r _ _ _ _ _ home _ <<< "$line" || true
+    fi
+  fi
+  if [[ -z $home && -r /etc/passwd ]]; then
+    home=$(awk -F: -v u="$uid" '$3 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)
+  fi
+  printf '%s' "$home"
+}
+
+canonical_path() {
+  local p="$1"
+  readlink -m -- "$p" 2>/dev/null || readlink -f -- "$p" 2>/dev/null || { [[ $p == "/" ]] && printf '/' || printf '%s' "${p%/}"; }
+}
+
+is_path_inside() {
+  local candidate parent
+  candidate=$(canonical_path "$1")
+  parent=$(canonical_path "$2")
+  [[ $candidate == "$parent" || ( $parent == "/" && $candidate == /* ) || $candidate == "$parent/"* ]]
+}
+
+is_temp_path() {
+  local target="$1" pw_home="${2:-}" env_tmp
+  if is_path_inside "$target" "/tmp" || is_path_inside "$target" "/var/tmp"; then
+    return 0
+  fi
+  env_tmp=$(trim_env "${TMPDIR:-}")
+  if [[ -n $env_tmp && $env_tmp != "/" ]]; then
+    if [[ -z $pw_home ]] || ! is_path_inside "$pw_home" "$env_tmp"; then
+      if is_path_inside "$target" "$env_tmp"; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+dbus_unix_path() {
+  local addr="${1:-}" entry param raw
+  [[ -n $addr ]] || return 1
+  local -a entries=() params=()
+  IFS=';' read -ra entries <<< "$addr"
+  for entry in "${entries[@]}"; do
+    entry=$(trim_env "$entry")
+    [[ $entry == unix:* ]] || continue
+    IFS=',' read -ra params <<< "${entry#unix:}"
+    for param in "${params[@]}"; do
+      if [[ $param == path=* ]]; then
+        raw=$(trim_env "${param#path=}")
+        if [[ -n $raw ]]; then
+          printf '%s' "$raw"
+          return 0
+        fi
+      fi
+    done
+  done
+  return 1
+}
+
+systemd_dir_escapes_real_user() {
+  local effective_config="$1" pw_home="$2" env_home="${3:-}"
+  [[ -n $effective_config && -n $pw_home ]] || return 1
+  local real_config="$pw_home/.config"
+  local same_home=1
+  if [[ -n $env_home && $(canonical_path "$env_home") != "$(canonical_path "$pw_home")" ]]; then
+    same_home=0
+  fi
+  if [[ $same_home -eq 1 && $(canonical_path "$effective_config") == "$(canonical_path "$real_config")" ]]; then
+    return 1
+  fi
+  local real_systemd="$real_config/systemd" probe
+  for probe in "$effective_config/systemd" "$effective_config/systemd/user" "$effective_config/systemd/user/omastoic.service"; do
+    if [[ -e $probe || -L $probe ]] && is_path_inside "$probe" "$real_systemd"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+should_skip_systemctl() {
+  if is_truthy_env "${OMASTOIC_NO_SYSTEMCTL:-}"; then return 0; fi
+  local bin resolved
+  bin=$(command -v systemctl 2>/dev/null || true)
+  [[ -n $bin ]] || return 0
+  resolved=$(canonical_path "$bin")
+  if ! is_system_binary "$resolved"; then return 1; fi
+  case "$(trim_env "${NODE_ENV:-}")" in [Tt][Ee][Ss][Tt]) return 0 ;; esac
+  case "$(trim_env "${BUN_ENV:-}")" in [Tt][Ee][Ss][Tt]) return 0 ;; esac
+  local env_home
+  env_home=$(trim_env "${HOME:-}")
+  [[ -n $env_home ]] || return 0
+  local pw_home
+  pw_home=$(passwd_home)
+  if [[ -n $pw_home && $(canonical_path "$env_home") != "$(canonical_path "$pw_home")" ]]; then
+    return 0
+  fi
+  local env_config effective_config
+  env_config=$(trim_env "${XDG_CONFIG_HOME:-}")
+  effective_config="${env_config:-$env_home/.config}"
+  if [[ -n $env_config ]] && is_temp_path "$env_config" "$pw_home"; then
+    if [[ -z $pw_home ]] || ! is_path_inside "$env_config" "$pw_home"; then
+      return 0
+    fi
+  fi
+  if systemd_dir_escapes_real_user "$effective_config" "$pw_home" "$env_home"; then
+    return 0
+  fi
+  local env_runtime bus_path
+  env_runtime=$(trim_env "${XDG_RUNTIME_DIR:-}")
+  if [[ -n $env_runtime ]]; then
+    if is_temp_path "$env_runtime" "$pw_home"; then
+      return 0
+    fi
+    bus_path=$(dbus_unix_path "${DBUS_SESSION_BUS_ADDRESS:-}" || true)
+    if [[ -n $bus_path ]] && ! is_path_inside "$bus_path" "$env_runtime" && is_path_inside "$bus_path" "/run/user"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+run_systemctl() {
+  if should_skip_systemctl; then return 0; fi
+  systemctl "$@"
+}
+
+unit_needs_disable() {
+  if should_skip_systemctl; then return 1; fi
+  local active_state enabled_state
+  active_state=$(systemctl --user is-active "$1" 2>/dev/null || true)
+  enabled_state=$(systemctl --user is-enabled "$1" 2>/dev/null || true)
+  case "$active_state:$enabled_state" in
+    inactive:disabled|inactive:not-found|failed:disabled|failed:not-found) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Refuse to tear down the real user's service, launcher, or state when invoked
+# from a split/temp shell whose config dir symlinks systemd into the real user's
+# ~/.config/systemd or uses a temp XDG_CONFIG_HOME alongside real HOME/STATE.
+_pw_home=$(passwd_home)
+_env_home=$(trim_env "${HOME:-}")
+_env_config=$(trim_env "${XDG_CONFIG_HOME:-}")
+if systemd_dir_escapes_real_user "$CONFIG" "$_pw_home" "$_env_home"; then
+  exit 0
+fi
+if [[ -n $_env_config && -n $_pw_home && -n $_env_home ]] \
+  && [[ $(canonical_path "$_env_home") == "$(canonical_path "$_pw_home")" ]] \
+  && is_temp_path "$_env_config" "$_pw_home" \
+  && ! is_path_inside "$_env_config" "$_pw_home" \
+  && is_path_inside "$STATE" "$_pw_home"; then
+  exit 0
+fi
+
 installed() { [[ -e $PLUGIN_DIR || -e $LEGACY_DIR ]]; }
 active() {
   # A transient/invalid config is not evidence that the plugin was disabled.
@@ -53,83 +234,6 @@ PRUNE_PATH="$CONFIG/systemd/user/omastoic-prune.path"
 PRUNE_UNIT="$CONFIG/systemd/user/omastoic-prune.service"
 BRANDING="$CONFIG/omarchy/branding/screensaver.txt"
 BACKUP="$BRANDING.pre-omastoic"
-
-trim_env() {
-  local s="${1:-}"
-  s="${s#"${s%%[![:space:]]*}"}"
-  s="${s%"${s##*[![:space:]]}"}"
-  printf '%s' "$s"
-}
-
-is_truthy_env() {
-  case "$(trim_env "${1:-}")" in
-    ""|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-is_system_binary() {
-  case "$1" in
-    /usr/*|/bin/*|/sbin/*|/run/current-system/*|/nix/store/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-passwd_home() {
-  local uid line="" home=""
-  uid=$(id -u)
-  if command -v getent >/dev/null 2>&1; then
-    line=$(getent passwd "$uid" 2>/dev/null || true)
-    if [[ -n $line ]]; then
-      IFS=: read -r _ _ _ _ _ home _ <<< "$line" || true
-    fi
-  fi
-  if [[ -z $home && -r /etc/passwd ]]; then
-    home=$(awk -F: -v u="$uid" '$3 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)
-  fi
-  printf '%s' "$home"
-}
-
-canonical_path() {
-  local p="$1"
-  readlink -f -- "$p" 2>/dev/null || { [[ $p == "/" ]] && printf '/' || printf '%s' "${p%/}"; }
-}
-
-should_skip_systemctl() {
-  if is_truthy_env "${OMASTOIC_NO_SYSTEMCTL:-}"; then return 0; fi
-  local bin resolved
-  bin=$(command -v systemctl 2>/dev/null || true)
-  [[ -n $bin ]] || return 0
-  resolved=$(canonical_path "$bin")
-  if ! is_system_binary "$resolved"; then return 1; fi
-  case "$(trim_env "${NODE_ENV:-}")" in [Tt][Ee][Ss][Tt]) return 0 ;; esac
-  case "$(trim_env "${BUN_ENV:-}")" in [Tt][Ee][Ss][Tt]) return 0 ;; esac
-  local env_home
-  env_home=$(trim_env "${HOME:-}")
-  [[ -n $env_home ]] || return 0
-  local pw_home
-  pw_home=$(passwd_home)
-  if [[ -n $pw_home && $(canonical_path "$env_home") != "$(canonical_path "$pw_home")" ]]; then
-    return 0
-  fi
-  return 1
-}
-
-run_systemctl() {
-  if should_skip_systemctl; then return 0; fi
-  systemctl "$@"
-}
-
-unit_needs_disable() {
-  if should_skip_systemctl; then return 1; fi
-  local active_state enabled_state
-  active_state=$(systemctl --user is-active "$1" 2>/dev/null || true)
-  enabled_state=$(systemctl --user is-enabled "$1" 2>/dev/null || true)
-  case "$active_state:$enabled_state" in
-    inactive:disabled|inactive:not-found|failed:disabled|failed:not-found) return 1 ;;
-    *) return 0 ;;
-  esac
-}
 
 # Fail loudly and retain units/records if systemd cannot stop the service.
 if owns unit "$UNIT" && unit_needs_disable omastoic.service; then run_systemctl --user disable --now omastoic.service; fi

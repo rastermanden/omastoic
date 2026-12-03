@@ -50,7 +50,20 @@ exit 0`);
   stub("ttfx", "exit 0");
   stub("hyprctl", 'if [[ -f "$HOME/clients.json" && $1 == clients ]]; then cat "$HOME/clients.json"; else echo "[]"; fi');
   stub("xdg-terminal-exec", "echo foot.desktop");
-  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: config, XDG_STATE_HOME: join(home, ".state"), XDG_DATA_HOME: data, XDG_CACHE_HOME: join(home, ".cache"), XDG_RUNTIME_DIR: join(home, "runtime"), HYPRLAND_INSTANCE_SIGNATURE: "test", PATH: `${bin}:${process.env.PATH}`, OMARCHY_PATH: join(home, "host") };
+  const runtime = join(home, "runtime");
+  mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  const baseEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) baseEnv[key] = value;
+  }
+  delete baseEnv.DBUS_SESSION_BUS_ADDRESS;
+  delete baseEnv.DBUS_STARTER_ADDRESS;
+  delete baseEnv.DBUS_STARTER_BUS_TYPE;
+  delete baseEnv.SYSTEMD_EXEC_PID;
+  delete baseEnv.NOTIFY_SOCKET;
+  delete baseEnv.DISPLAY;
+  delete baseEnv.WAYLAND_DISPLAY;
+  const env = { ...baseEnv, HOME: home, XDG_CONFIG_HOME: config, XDG_STATE_HOME: join(home, ".state"), XDG_DATA_HOME: data, XDG_CACHE_HOME: join(home, ".cache"), XDG_RUNTIME_DIR: runtime, SYSTEMD_UNIT_PATH: join(config, "systemd/user"), HYPRLAND_INSTANCE_SIGNATURE: "test", PATH: `${bin}:${process.env.PATH ?? ""}`, OMARCHY_PATH: join(home, "host") };
   const exec = async (command: string[], extra: Record<string, string> = {}) => {
     const process = Bun.spawn(command, { cwd: root, env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(process.stdout).text(), new Response(process.stderr).text(), process.exited]);
