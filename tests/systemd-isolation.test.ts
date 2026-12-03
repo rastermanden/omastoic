@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { SYSTEMCTL_GUARD_EXIT, writeSystemctlGuard } from "../scripts/isolated-env.ts";
@@ -17,6 +17,7 @@ const FAKE_RUNTIME_DIR = "/run/user/999999/omastoic-nonexistent";
 const FAKE_REAL_BUS = `unix:path=${FAKE_RUNTIME_DIR}/bus`;
 const BWRAP_WORK = "/tmp/omastoic-work";
 const BWRAP_SRC = "/tmp/omastoic-src";
+const BWRAP_BUN = "/tmp/omastoic-bun";
 
 function probeBwrap(): boolean {
   if (!Bun.which("bwrap")) return false;
@@ -126,8 +127,8 @@ function runInBwrap(opts: {
   env: Record<string, string>;
 }) {
   const uid = process.getuid!();
-  // Bind simHome onto hostPasswdHome BEFORE binding scratch onto /tmp/omastoic-work
-  // so host TMPDIR living under hostPasswdHome can never shadow stubs or temp dirs.
+  // Bind simHome onto hostPasswdHome BEFORE binding scratch/src/bun under /tmp
+  // so host TMPDIR or ~/.bun/bin/bun living under hostPasswdHome is never shadowed.
   const args = [
     "--ro-bind", "/", "/",
     "--dev", "/dev",
@@ -138,6 +139,7 @@ function runInBwrap(opts: {
     "--bind", opts.simHome, opts.hostPasswdHome,
     "--bind", opts.scratch, BWRAP_WORK,
     "--ro-bind", root, BWRAP_SRC,
+    "--ro-bind", realpathSync(process.execPath), BWRAP_BUN,
     "--clearenv",
   ];
   for (const [k, v] of Object.entries(opts.env)) {
@@ -359,7 +361,7 @@ test("MUST-FIX 1 & 2 (bwrap): CLI refuses setup, uninstall, off, and on for syml
           scratch,
           simHome,
           hostPasswdHome,
-          command: [process.execPath, `${BWRAP_SRC}/src/cli.ts`, ...cliArgs],
+          command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, ...cliArgs],
           env: {
             ...scenario.env,
             OMASTOIC_SYSTEMCTL_GUARD_LOG: `${BWRAP_WORK}/guard.log`,
@@ -569,8 +571,8 @@ test("MUST-FIX 3: prune.sh and CLI uninstall/off refuse and retain real unit fil
         ["unset XDG_RUNTIME_DIR + /run/user bus", { XDG_RUNTIME_DIR: "", DBUS_SESSION_BUS_ADDRESS: FAKE_REAL_BUS, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "", BUN_ENV: "" }],
       ] as const) {
         for (const cmd of [
-          [process.execPath, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
-          [process.execPath, `${BWRAP_SRC}/src/cli.ts`, "off"],
+          [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
+          [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "off"],
           ["bash", `${BWRAP_SRC}/scripts/prune.sh`],
         ]) {
           const res = runInBwrap({
@@ -633,7 +635,7 @@ test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG
         scratch,
         simHome,
         hostPasswdHome,
-        command: [process.execPath, `${BWRAP_SRC}/src/cli.ts`, "setup", "--on-first", "--quiet"],
+        command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "setup", "--on-first", "--quiet"],
         env,
       });
       expect(setupRes.code, `${mode} setup failed: ${setupRes.stderr}`).toBe(0);
@@ -644,7 +646,7 @@ test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG
         scratch,
         simHome,
         hostPasswdHome,
-        command: [process.execPath, `${BWRAP_SRC}/src/cli.ts`, "off"],
+        command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "off"],
         env,
       });
       expect(offRes.code, `${mode} off failed: ${offRes.stderr}`).toBe(0);
@@ -653,7 +655,7 @@ test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG
         scratch,
         simHome,
         hostPasswdHome,
-        command: [process.execPath, `${BWRAP_SRC}/src/cli.ts`, "on"],
+        command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "on"],
         env,
       });
       expect(onRes.code, `${mode} on failed: ${onRes.stderr}`).toBe(0);
@@ -662,7 +664,7 @@ test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG
         scratch,
         simHome,
         hostPasswdHome,
-        command: [process.execPath, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
+        command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
         env,
       });
       expect(uninstallRes.code, `${mode} uninstall failed: ${uninstallRes.stderr}`).toBe(0);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -514,6 +514,7 @@ test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl i
     rmSync(join(isolated.bin, "systemctl"), { force: true });
     const isoMount = "/tmp/omastoic-isolated-home";
     const srcMount = "/tmp/omastoic-src";
+    const bunMount = "/tmp/omastoic-bun";
     const bwrapExec = (cmd: string[]) => {
       const envEntries: Record<string, string> = {
         HOME: isoMount,
@@ -540,6 +541,7 @@ test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl i
         "--tmpfs", `/run/user/${uid}`,
         "--bind", isolated.home, isoMount,
         "--ro-bind", root, srcMount,
+        "--ro-bind", realpathSync(process.execPath), bunMount,
         "--clearenv",
       ];
       for (const [k, v] of Object.entries(envEntries)) args.push("--setenv", k, v);
@@ -548,19 +550,19 @@ test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl i
       return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
     };
     try {
-      const setupResult = bwrapExec([process.execPath, `${srcMount}/src/cli.ts`, "setup", "--on-first", "--quiet"]);
+      const setupResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "setup", "--on-first", "--quiet"]);
       expect(setupResult.code, setupResult.stderr).toBe(0);
       expect(setupResult.stderr).toBe("");
 
-      const statusResult = bwrapExec([process.execPath, `${srcMount}/src/cli.ts`, "status"]);
+      const statusResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "status"]);
       expect(statusResult.code, statusResult.stderr).toBe(0);
       expect(statusResult.stderr).toBe("");
 
-      const configResult = bwrapExec([process.execPath, `${srcMount}/src/cli.ts`, "config", "--interval", "90"]);
+      const configResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "config", "--interval", "90"]);
       expect(configResult.code, configResult.stderr).toBe(0);
       expect(configResult.stderr).toBe("");
 
-      const panelResult = bwrapExec([process.execPath, `${srcMount}/src/cli.ts`, "panel", "apply", JSON.stringify({ authors: ["marcus"] })]);
+      const panelResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "panel", "apply", JSON.stringify({ authors: ["marcus"] })]);
       expect(panelResult.code, panelResult.stderr).toBe(0);
       expect(panelResult.stderr).toBe("");
 
