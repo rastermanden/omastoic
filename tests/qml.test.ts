@@ -1253,15 +1253,18 @@ Item {
       nonAsciiImage.text = "/tmp/epictetus.png"
       nonAsciiCitation.text = "Enchiridion 1"
       nonAsciiQuote.text = "Some things are in our control."
-      // Even if the user re-collapses Advanced, Add author remains clickable and re-opens Advanced with guidance.
+      // Even if the user re-collapses Advanced, Add author stays disabled with an Author id hint and keyboard submit re-opens Advanced.
       panel.authorAdvancedOpen = false
       wait(20)
       var addBtn = findOne(panel, function(item) { return item.label === "Add author" && item.visible })
-      verify(addBtn !== null)
-      compare(addBtn.available, true)
-      panel.reveal(addBtn)
-      wait(20)
-      mouseClick(addBtn)
+      var authorHint = findOne(panel, function(item) { return item.objectName === "authorFormHintText" && item.visible })
+      verify(addBtn !== null && authorHint !== null)
+      compare(addBtn.available, false)
+      verify(authorHint.text.indexOf("Author id") !== -1)
+      verify(innerButton(addBtn).Accessible.description.indexOf("Author id") !== -1)
+      nonAsciiCitation.forceActiveFocus()
+      wait(10)
+      keyClick(Qt.Key_Return)
       wait(20)
       compare(panel.authorAdvancedOpen, true)
       compare(panel.errorScope, "author")
@@ -2184,7 +2187,7 @@ Item {
         return findOne(field.parent, function(item) { return item.hasOwnProperty("border") && item.enabled === false })
       }
 
-      // 1. Add author: clicking Add author while fields are empty explains every missing field, highlights them, and focuses the first.
+      // 1. Add author: disabled with a short hint while empty, keyboard-reachable, and failed submit rewrites/clears Fill in… live.
       var addAuthorBtn = findOne(panel, function(item) { return item.label === "Add an author" && item.visible })
       verify(addAuthorBtn !== null)
       mouseClick(addAuthorBtn)
@@ -2196,9 +2199,10 @@ Item {
       var citationField = findOne(panel, function(item) { return item.objectName === "authorCitationField" && item.visible })
       var quoteField = findOne(panel, function(item) { return item.objectName === "authorTextField" && item.visible })
       var submitBtn = findOne(panel, function(item) { return item.label === "Add author" && item.visible })
-      verify(nameField && datesField && imageField && citationField && quoteField && submitBtn)
+      var authorHint = findOne(panel, function(item) { return item.objectName === "authorFormHintText" })
+      verify(nameField && datesField && imageField && citationField && quoteField && submitBtn && authorHint)
 
-      // Placeholders look like prompts/examples and render italic while empty.
+      // Placeholders look like prompts/examples, render italic while empty, and stay fainter than typed ink.
       compare(nameField.placeholderText, "Example: Musonius Rufus")
       compare(datesField.placeholderText, "Example: c. AD 30 – 100")
       compare(imageField.placeholderText, "Choose or type an image path")
@@ -2206,12 +2210,37 @@ Item {
       compare(quoteField.placeholderText, "Type the quote")
       compare(nameField.font.italic, true)
       compare(citationField.font.italic, true)
+      verify(panel.hint.a <= 0.4)
+      verify(panel.hint.a < panel.ink.a)
+      var quotePlaceholder = findOne(quoteField, function(item) { return item.text === "Type the quote" && item.visible })
+      verify(quotePlaceholder !== null)
+      compare(quotePlaceholder.font.italic, true)
+      compare(String(quotePlaceholder.color), String(panel.hint))
 
-      compare(submitBtn.available, true)
+      // Add author starts disabled with a visible hint and accessible reason, and stays Tab-focusable.
+      compare(submitBtn.available, false)
+      compare(authorHint.visible, true)
+      compare(authorHint.text, "Fill in Name, Portrait image, Citation, and Quote.")
+      compare(innerButton(submitBtn).Accessible.description, "Disabled. Fill in Name, Portrait image, Citation, and Quote.")
       mouseClick(submitBtn)
+      wait(10)
+      compare(findProcessFor("apply"), null)
+      compare(panel.error, "")
+      submitBtn.takeFocus()
+      wait(10)
+      compare(submitBtn.buttonFocused, true)
+      keyClick(Qt.Key_Return)
+      wait(10)
+      compare(findProcessFor("apply"), null)
+
+      // Failed submit via Return explains every missing field, hides the duplicate hint, highlights them, and focuses the first.
+      nameField.forceActiveFocus()
+      wait(10)
+      keyClick(Qt.Key_Return)
       wait(20)
       compare(panel.errorScope, "author")
       compare(panel.error, "Fill in Name, Portrait image, Citation, and Quote.")
+      compare(authorHint.visible, false)
       compare(panel.missingAuthorFields.join(","), "name,image,citation,text")
       compare(findProcessFor("apply"), null)
       compare(nameField.activeFocus, true)
@@ -2220,32 +2249,68 @@ Item {
       compare(String(borderFor(imageField).border.color), String(Commons.Color.urgent))
       compare(String(borderFor(citationField).border.color), String(Commons.Color.urgent))
 
-      // Typing into Name removes its urgent highlight and italic styling while keeping remaining missing fields flagged.
+      // Filling each listed field immediately removes it from Fill in… and clears its urgent border.
       nameField.text = "David Hume"
+      wait(10)
       compare(nameField.font.italic, false)
       compare(panel.missingAuthorFields.join(","), "image,citation,text")
+      compare(panel.error, "Fill in Portrait image, Citation, and Quote.")
+      verify(String(borderFor(nameField).border.color) !== String(Commons.Color.urgent))
+
+      // Clearing a fixed field while the error is active adds it back immediately; a non-ASCII name adds Author id.
+      nameField.text = ""
+      wait(10)
+      compare(panel.missingAuthorFields.join(","), "name,image,citation,text")
+      compare(panel.error, "Fill in Name, Portrait image, Citation, and Quote.")
+      compare(String(borderFor(nameField).border.color), String(Commons.Color.urgent))
+
+      nameField.text = "Ἐπίκτητος"
+      wait(10)
+      compare(panel.missingAuthorFields.join(","), "image,citation,text,slug")
+      compare(panel.error, "Fill in Portrait image, Citation, Quote, and Author id.")
+
+      nameField.text = "David Hume"
+      wait(10)
+      compare(panel.missingAuthorFields.join(","), "image,citation,text")
+      compare(panel.error, "Fill in Portrait image, Citation, and Quote.")
+
       imageField.text = "/tmp/hume.png"
+      wait(10)
+      compare(panel.missingAuthorFields.join(","), "citation,text")
+      compare(panel.error, "Fill in Citation and Quote.")
+      verify(String(borderFor(imageField).border.color) !== String(Commons.Color.urgent))
+
       quoteField.text = "Reason is, and ought only to be the slave of the passions."
       wait(10)
       compare(panel.missingAuthorFields.join(","), "citation")
-
-      // Submitting with only Citation missing names only Citation, focuses it, and typing Citation clears the error.
-      mouseClick(submitBtn)
-      wait(20)
       compare(panel.error, "Fill in Citation.")
-      compare(panel.missingAuthorFields.join(","), "citation")
-      compare(citationField.activeFocus, true)
+      compare(quoteField.invalid, false)
+      compare(submitBtn.available, false)
+
+      // Filling the last remaining field clears the error at once without another submit and enables Add author.
       citationField.text = "Treatise II.3.3"
       wait(10)
       compare(panel.missingAuthorFields.length, 0)
       compare(panel.error, "")
+      compare(panel.errorScope, "")
+      compare(authorHint.visible, false)
+      compare(submitBtn.available, true)
+      compare(innerButton(submitBtn).Accessible.description, "")
+
+      // Clearing a required field disables Add author again and updates the hint.
+      nameField.text = ""
+      wait(10)
+      compare(submitBtn.available, false)
+      compare(authorHint.visible, true)
+      compare(authorHint.text, "Fill in Name.")
+      compare(innerButton(submitBtn).Accessible.description, "Disabled. Fill in Name.")
 
       var cancelAuthorBtn = findOne(panel, function(item) { return item.label === "Cancel" && item.visible })
       verify(cancelAuthorBtn !== null)
       mouseClick(cancelAuthorBtn)
       wait(20)
 
-      // 2. Edit author: submitting with no changes shows guidance and clears on any edit; unpaired Citation highlights Quote.
+      // 2. Edit author: Save changes disables with a hint when unchanged or when required fields are empty, and rewrites/clears errors live.
       var editBtn = findOne(panel, function(item) { return item.label === "Edit" && item.visible })
       verify(editBtn !== null)
       mouseClick(editBtn)
@@ -2257,28 +2322,39 @@ Item {
       var saveBtn = findOne(panel, function(item) { return item.label === "Save changes" && item.visible })
       verify(editName && editDates && editCite && editQuote && saveBtn)
 
-      mouseClick(saveBtn)
-      wait(20)
-      compare(panel.error, "Change the portrait, name, dates, or quote first.")
-      compare(panel.errorScope, "author")
+      compare(saveBtn.available, false)
+      compare(authorHint.visible, true)
+      compare(authorHint.text, "Change the portrait, name, dates, or quote first.")
+      compare(innerButton(saveBtn).Accessible.description, "Disabled. Change the portrait, name, dates, or quote first.")
+
       editDates.text = "c. 30–101"
       wait(10)
-      compare(panel.error, "")
-      compare(panel.errorScope, "")
+      compare(saveBtn.available, true)
+      compare(authorHint.visible, false)
+      compare(innerButton(saveBtn).Accessible.description, "")
 
-      editDates.text = "c. 30–100"
-      mouseClick(saveBtn)
-      wait(20)
-      compare(panel.error, "Change the portrait, name, dates, or quote first.")
-      editName.text = "Musonius Rufus II"
+      // Clearing Name or entering an unpaired citation/quote disables Save changes with a hint.
+      editName.text = ""
       wait(10)
-      compare(panel.error, "")
-      compare(panel.errorScope, "")
-      editName.text = "Musonius Rufus"
+      compare(saveBtn.available, false)
+      compare(authorHint.visible, true)
+      compare(authorHint.text, "Fill in Name.")
 
       editCite.text = "Lectures IX"
-      mouseClick(saveBtn)
+      wait(10)
+      compare(saveBtn.available, false)
+      compare(authorHint.text, "Fill in Name and Quote.")
+      editCite.forceActiveFocus()
+      wait(10)
+      keyClick(Qt.Key_Return)
       wait(20)
+      compare(panel.error, "Fill in Name and Quote.")
+      compare(panel.missingAuthorFields.join(","), "name,text")
+      compare(editQuote.invalid, true)
+
+      // Fixing Name rewrites the error live to the remaining unpaired Quote; clearing Citation clears the error at once.
+      editName.text = "Musonius Rufus"
+      wait(10)
       compare(panel.error, "Fill in Quote to match the citation.")
       compare(panel.missingAuthorFields.join(","), "text")
       compare(editQuote.invalid, true)
@@ -2286,11 +2362,24 @@ Item {
       wait(10)
       compare(panel.error, "")
       compare(editQuote.invalid, false)
+      compare(saveBtn.available, true)
+
+      editQuote.text = "Train."
+      wait(10)
+      compare(saveBtn.available, false)
+      compare(authorHint.visible, true)
+      compare(authorHint.text, "Fill in Citation to match the quote.")
+      editQuote.text = ""
+      editDates.text = "c. 30–100"
+      wait(10)
+      compare(saveBtn.available, false)
+      compare(authorHint.text, "Change the portrait, name, dates, or quote first.")
+
       var cancelEditBtn = findOne(panel, function(item) { return item.label === "Cancel" && item.visible })
       mouseClick(cancelEditBtn)
       wait(20)
 
-      // 3. Add quote: clicking Add quote while Quote is missing explains it, highlights QuoteArea, and clears when typed.
+      // 3. Add quote: disabled with a hint while empty, keyboard-reachable, and failed submit rewrites/clears Fill in… live.
       var addQuoteBtn = findOne(panel, function(item) { return item.label === "Add your own quote" && item.visible })
       verify(addQuoteBtn !== null)
       mouseClick(addQuoteBtn)
@@ -2298,23 +2387,46 @@ Item {
       var qCite = findOne(panel, function(item) { return item.objectName === "quoteCitationField" && item.visible })
       var qText = findOne(panel, function(item) { return item.objectName === "quoteTextField" && item.visible })
       var qSubmit = findOne(panel, function(item) { return item.label === "Add quote" && item.visible })
-      verify(qCite && qText && qSubmit)
+      var qHint = findOne(panel, function(item) { return item.objectName === "quoteFormHintText" })
+      verify(qCite && qText && qSubmit && qHint)
       compare(qCite.placeholderText, "Example: Meditations IV.17")
       compare(qText.placeholderText, "Type the quote")
       compare(qCite.font.italic, true)
-      qCite.text = "Meditations IV.1"
-      compare(qCite.font.italic, false)
-      mouseClick(qSubmit)
+      compare(qSubmit.available, false)
+      compare(qHint.visible, true)
+      compare(qHint.text, "Fill in Citation and Quote.")
+      compare(innerButton(qSubmit).Accessible.description, "Disabled. Fill in Citation and Quote.")
+      qSubmit.takeFocus()
+      wait(10)
+      compare(qSubmit.buttonFocused, true)
+
+      qCite.forceActiveFocus()
+      wait(10)
+      keyClick(Qt.Key_Return)
       wait(20)
       compare(panel.errorScope, "quote")
-      compare(panel.error, "Fill in Quote.")
-      compare(panel.missingQuoteFields.join(","), "text")
+      compare(panel.error, "Fill in Citation and Quote.")
+      compare(qHint.visible, false)
+      compare(panel.missingQuoteFields.join(","), "citation,text")
+      compare(qCite.activeFocus, true)
       compare(qText.invalid, true)
-      compare(qText.editFocused, true)
+
+      qCite.text = "Meditations IV.1"
+      wait(10)
+      compare(qCite.font.italic, false)
+      compare(panel.missingQuoteFields.join(","), "text")
+      compare(panel.error, "Fill in Quote.")
+      compare(qText.invalid, true)
+      compare(qSubmit.available, false)
+
       qText.text = "Our inward power turns obstacles into fuel."
       wait(10)
       compare(panel.error, "")
+      compare(panel.errorScope, "")
       compare(qText.invalid, false)
+      compare(qHint.visible, false)
+      compare(qSubmit.available, true)
+      compare(innerButton(qSubmit).Accessible.description, "")
       var cancelQuoteBtn = findOne(panel, function(item) { return item.label === "Cancel" && item.visible })
       mouseClick(cancelQuoteBtn)
       wait(20)
@@ -3599,10 +3711,14 @@ Item {
       compare(slugField.Accessible.description, "Example: musonius")
       compare(slugField.Accessible.labelledBy.text, "Author id")
 
-      // Trigger validation error on Add author and check AlertMessage exposure.
+      // Disabled Add author exposes its reason; Return triggers validation error and AlertMessage exposure.
       var addSubmitBtn = findOne(panel, function(item) { return item.label === "Add author" && item.visible })
       verify(addSubmitBtn !== null)
-      mouseClick(addSubmitBtn)
+      compare(addSubmitBtn.available, false)
+      compare(innerButton(addSubmitBtn).Accessible.description, "Disabled. Fill in Name, Portrait image, Citation, and Quote.")
+      nameField.forceActiveFocus()
+      wait(10)
+      keyClick(Qt.Key_Return)
       wait(20)
       var authorErr = findOne(panel, function(item) { return item.objectName === "authorErrorText" && item.visible })
       verify(authorErr !== null)
@@ -3662,7 +3778,11 @@ Item {
 
       var qSubmitBtn = findOne(panel, function(item) { return item.label === "Add quote" && item.visible })
       verify(qSubmitBtn !== null)
-      mouseClick(qSubmitBtn)
+      compare(qSubmitBtn.available, false)
+      compare(innerButton(qSubmitBtn).Accessible.description, "Disabled. Fill in Citation and Quote.")
+      qCite.forceActiveFocus()
+      wait(10)
+      keyClick(Qt.Key_Return)
       wait(20)
       var quoteErr = findOne(panel, function(item) { return item.objectName === "quoteErrorText" && item.visible })
       verify(quoteErr !== null)
@@ -3885,7 +4005,9 @@ Item {
       qCite.text = ""
       panel.reveal(qSubmit)
       wait(20)
-      mouseClick(qSubmit)
+      qText.takeFocus()
+      wait(10)
+      keyClick(Qt.Key_Return, Qt.ControlModifier)
       wait(30)
       compare(panel.errorScope, "quote")
       compare(qCite.activeFocus, true)
@@ -3955,11 +4077,19 @@ Item {
         // Author validation error -> 1 author announcement, 0 status announcements.
         mouseClick(addAuthorBtn)
         wait(20)
-        var addSubmitBtn = findOne(panel, function(item) { return item.label === "Add author" && item.visible })
-        verify(addSubmitBtn !== null)
-        mouseClick(addSubmitBtn)
+        var addNameField = findOne(panel, function(item) { return item.objectName === "authorNameField" && item.visible })
+        verify(addNameField !== null)
+        addNameField.forceActiveFocus()
+        wait(10)
+        keyClick(Qt.Key_Return)
         wait(10)
         compare(statusLog.length, 0)
+        compare(authorLog.length, 1)
+
+        // Live Fill in… rewrite on typing updates panel.error without firing another assertive announcement.
+        addNameField.text = "David Hume"
+        wait(10)
+        compare(panel.error, "Fill in Portrait image, Citation, and Quote.")
         compare(authorLog.length, 1)
 
         // Portrait preview error while open -> 1 preview announcement.
@@ -4000,9 +4130,11 @@ Item {
         quoteLog = []
         mouseClick(addQuoteBtn)
         wait(20)
-        var qSubmitBtn = findOne(panel, function(item) { return item.label === "Add quote" && item.visible })
-        verify(qSubmitBtn !== null)
-        mouseClick(qSubmitBtn)
+        var qCiteField = findOne(panel, function(item) { return item.objectName === "quoteCitationField" && item.visible })
+        verify(qCiteField !== null)
+        qCiteField.forceActiveFocus()
+        wait(10)
+        keyClick(Qt.Key_Return)
         wait(10)
         compare(statusLog.length, 0)
         compare(quoteLog.length, 1)
