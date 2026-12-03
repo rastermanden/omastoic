@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 export type SystemctlContext = {
   env: Record<string, string | undefined>;
@@ -67,21 +67,25 @@ export function readPasswdHomedir(uid: number | undefined = process.getuid?.()):
 
 const MAX_SYMLINK_HOPS = 40;
 
-function canonicalPath(inputPath: string): string {
-  const abs = resolve(inputPath);
-  const parts = abs.split("/").filter(Boolean);
+const SYSTEMD_UNIT_FILES = [
+  "omastoic.service",
+  "omastoic-prune.service",
+  "omastoic-prune.path",
+] as const;
+
+export function canonicalPath(inputPath: string, cwd: string = process.cwd()): string {
+  const raw = inputPath.trim();
+  if (!raw) return "";
+  const queue = isAbsolute(raw)
+    ? raw.split("/").filter((s) => s !== "" && s !== ".")
+    : [...cwd.split("/"), ...raw.split("/")].filter((s) => s !== "" && s !== ".");
   let current = "/";
   let hops = 0;
-  let i = 0;
-  while (i < parts.length) {
-    const segment = parts[i]!;
-    if (segment === ".") {
-      i++;
-      continue;
-    }
+  while (queue.length > 0) {
+    const segment = queue.shift()!;
+    if (segment === ".") continue;
     if (segment === "..") {
       current = dirname(current);
-      i++;
       continue;
     }
     const next = join(current, segment);
@@ -90,7 +94,6 @@ function canonicalPath(inputPath: string): string {
       stat = lstatSync(next);
     } catch {
       current = next;
-      i++;
       continue;
     }
     if (stat.isSymbolicLink() && hops < MAX_SYMLINK_HOPS) {
@@ -100,20 +103,16 @@ function canonicalPath(inputPath: string): string {
         target = readlinkSync(next);
       } catch {
         current = next;
-        i++;
         continue;
       }
-      const targetParts = target.split("/").filter(Boolean);
-      const remaining = parts.slice(i + 1);
+      const targetParts = target.split("/").filter((s) => s !== "" && s !== ".");
       if (isAbsolute(target)) {
         current = "/";
       }
-      parts.splice(0, parts.length, ...targetParts, ...remaining);
-      i = 0;
+      queue.unshift(...targetParts);
       continue;
     }
     current = next;
-    i++;
   }
   return current;
 }
@@ -121,11 +120,12 @@ function canonicalPath(inputPath: string): string {
 export function isPathInside(candidate: string, parent: string): boolean {
   const c = canonicalPath(candidate);
   const p = canonicalPath(parent);
+  if (!c || !p) return false;
   return c === p || c.startsWith(p === "/" ? "/" : `${p}/`);
 }
 
 function isTempPath(path: string, env: Record<string, string | undefined>, passwdHome: string | null): boolean {
-  const roots = ["/tmp", "/var/tmp"];
+  const roots = ["/tmp", "/var/tmp", "/dev/shm"];
   const envTmp = env.TMPDIR?.trim();
   if (envTmp && envTmp !== "/" && (!passwdHome || !isPathInside(passwdHome, envTmp))) {
     roots.push(envTmp);
@@ -152,6 +152,16 @@ export function dbusUnixPath(address: string | undefined): string | null {
   return null;
 }
 
+function pathPresent(path: string): boolean {
+  if (existsSync(path)) return true;
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function systemdDirEscapesRealUser(
   envConfig: string | undefined,
   passwdHome: string | null,
@@ -163,23 +173,153 @@ export function systemdDirEscapesRealUser(
   const sameHome = !envHome?.trim() || canonicalPath(envHome.trim()) === canonicalPath(passwdHome);
   if (sameHome && canonicalPath(trimmed) === canonicalPath(realConfig)) return false;
   const realSystemd = join(realConfig, "systemd");
-  for (const probe of [
+  const probes = [
     join(trimmed, "systemd"),
     join(trimmed, "systemd/user"),
-    join(trimmed, "systemd/user/omastoic.service"),
+    ...SYSTEMD_UNIT_FILES.map((file) => join(trimmed, "systemd/user", file)),
+  ];
+  return probes.some((probe) => pathPresent(probe) && isPathInside(probe, realSystemd));
+}
+
+function effectiveEnvPaths(env: Record<string, string | undefined>) {
+  const envHome = env.HOME?.trim() ?? "";
+  const envConfig = env.XDG_CONFIG_HOME?.trim() ?? "";
+  const envStateHome = env.XDG_STATE_HOME?.trim() ?? "";
+  const envDataHome = env.XDG_DATA_HOME?.trim() ?? "";
+  const effectiveConfig = envConfig || (envHome ? join(envHome, ".config") : "");
+  const effectiveStateHome = envStateHome || (envHome ? join(envHome, ".local/state") : "");
+  const effectiveState = effectiveStateHome ? join(effectiveStateHome, "omastoic") : "";
+  const effectiveData = envDataHome || (envHome ? join(envHome, ".local/share") : "");
+  return { envHome, envConfig, effectiveConfig, effectiveState, effectiveData };
+}
+
+function readRecordedConfigRoot(stateDir: string): string | null {
+  if (!stateDir) return null;
+  try {
+    const raw = readFileSync(join(stateDir, "config.root"), "utf8").trim();
+    return raw ? canonicalPath(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasInstallationState(stateDir: string): boolean {
+  if (!stateDir) return false;
+  for (const rel of [
+    "installed",
+    "launcher.target",
+    "owned/unit",
+    "owned/prune-unit",
+    "owned/prune-path",
+    "owned/prune-script",
   ]) {
-    let present = existsSync(probe);
-    if (!present) {
-      try {
-        lstatSync(probe);
-        present = true;
-      } catch {
-        present = false;
-      }
-    }
-    if (present && isPathInside(probe, realSystemd)) return true;
+    if (existsSync(join(stateDir, rel))) return true;
   }
   return false;
+}
+
+export function isTargetingRealUser(
+  env: Record<string, string | undefined>,
+  passwdHome: string | null,
+): boolean {
+  if (!passwdHome) return false;
+  const { envHome, effectiveConfig, effectiveState, effectiveData } = effectiveEnvPaths(env);
+  const realHome = canonicalPath(passwdHome);
+  const homeCanon = envHome ? canonicalPath(envHome) : "";
+  if (homeCanon && homeCanon === realHome) return true;
+  for (const path of [effectiveConfig, effectiveState, effectiveData]) {
+    if (!path) continue;
+    if (isPathInside(path, realHome) && (!homeCanon || !isPathInside(path, homeCanon))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type BoundaryContext = {
+  env: Record<string, string | undefined>;
+  passwdHome: string | null;
+  requireExistingOwner?: boolean;
+};
+
+/**
+ * Single source of truth for refusing unit/launcher/state mutations when HOME,
+ * XDG_CONFIG_HOME, XDG_STATE_HOME, XDG_DATA_HOME, or systemd unit paths split
+ * across roots or escape into the real user's ~/.config/systemd.
+ */
+export function installationBoundaryViolation(ctx: BoundaryContext): string | null {
+  const { passwdHome } = ctx;
+  const { envHome, effectiveConfig, effectiveState, effectiveData } = effectiveEnvPaths(ctx.env);
+
+  if (passwdHome && effectiveConfig && systemdDirEscapesRealUser(effectiveConfig, passwdHome, envHome)) {
+    return "refusing to modify files when systemd unit paths resolve into the real user's ~/.config/systemd";
+  }
+
+  const recordedConfig = readRecordedConfigRoot(effectiveState);
+  const configCanon = effectiveConfig ? canonicalPath(effectiveConfig) : "";
+
+  if (!passwdHome) {
+    if (recordedConfig && configCanon && recordedConfig !== configCanon) {
+      return "refusing to modify state owned by a different XDG_CONFIG_HOME";
+    }
+    return null;
+  }
+
+  const realHome = canonicalPath(passwdHome);
+  const homeCanon = envHome ? canonicalPath(envHome) : "";
+  const sameHome = Boolean(homeCanon && homeCanon === realHome);
+
+  if (!sameHome) {
+    for (const [label, path] of [
+      ["XDG_CONFIG_HOME", effectiveConfig],
+      ["XDG_STATE_HOME", effectiveState],
+      ["XDG_DATA_HOME", effectiveData],
+    ] as const) {
+      if (path && isPathInside(path, realHome) && (!homeCanon || !isPathInside(path, homeCanon))) {
+        return `refusing to modify real user ${label} from an isolated HOME`;
+      }
+    }
+    if (recordedConfig && configCanon && recordedConfig !== configCanon) {
+      return "refusing to modify state owned by a different XDG_CONFIG_HOME";
+    }
+    return null;
+  }
+
+  // HOME resolves to the real passwd home: require CONFIG, STATE, and DATA to
+  // stay inside the same real home root and match the recorded installation owner.
+  if (!effectiveConfig || !isPathInside(effectiveConfig, realHome)) {
+    return "refusing to use an XDG_CONFIG_HOME outside the real user HOME";
+  }
+  if (!effectiveState || !isPathInside(effectiveState, realHome)) {
+    return "refusing to use an XDG_STATE_HOME outside the real user HOME";
+  }
+  if (!effectiveData || !isPathInside(effectiveData, realHome)) {
+    return "refusing to use an XDG_DATA_HOME outside the real user HOME";
+  }
+  if (isPathInside(effectiveConfig, join(realHome, ".cache"))) {
+    return "refusing to use a cache directory as XDG_CONFIG_HOME with the real user HOME";
+  }
+  if (recordedConfig && recordedConfig !== configCanon) {
+    return "refusing to modify real user state owned by a different XDG_CONFIG_HOME";
+  }
+
+  const defaultRealConfig = canonicalPath(join(realHome, ".config"));
+  if (!recordedConfig && configCanon !== defaultRealConfig) {
+    const hasState = hasInstallationState(effectiveState);
+    const defaultHasRealInstall =
+      existsSync(join(defaultRealConfig, "systemd/user/omastoic.service")) ||
+      existsSync(join(defaultRealConfig, "omarchy/plugins/io.github.rastermanden.omastoic")) ||
+      existsSync(join(defaultRealConfig, "omarchy/plugins/omastoic"));
+    const configHasUnit = existsSync(join(configCanon, "systemd/user/omastoic.service"));
+    if (hasState && (defaultHasRealInstall || !configHasUnit)) {
+      return "refusing to modify existing real user installation from a different XDG_CONFIG_HOME";
+    }
+    if (ctx.requireExistingOwner && !configHasUnit) {
+      return "refusing cleanup for an unrecorded non-default XDG_CONFIG_HOME under the real user HOME";
+    }
+  }
+
+  return null;
 }
 
 export function shouldSkipSystemctl(ctx: SystemctlContext): boolean {
@@ -197,25 +337,45 @@ export function shouldSkipSystemctl(ctx: SystemctlContext): boolean {
   if (ctx.passwdHome && canonicalPath(envHome) !== canonicalPath(ctx.passwdHome)) {
     return true;
   }
+  if (installationBoundaryViolation({ env: ctx.env, passwdHome: ctx.passwdHome }) !== null) {
+    return true;
+  }
   const envConfig = ctx.env.XDG_CONFIG_HOME?.trim();
-  const effectiveConfig = envConfig || join(envHome, ".config");
   if (envConfig && isTempPath(envConfig, ctx.env, ctx.passwdHome) && (!ctx.passwdHome || !isPathInside(envConfig, ctx.passwdHome))) {
     return true;
   }
-  if (systemdDirEscapesRealUser(effectiveConfig, ctx.passwdHome, envHome)) {
+  const envRuntime = ctx.env.XDG_RUNTIME_DIR?.trim();
+  if (envRuntime && isTempPath(envRuntime, ctx.env, ctx.passwdHome)) {
     return true;
   }
-  const envRuntime = ctx.env.XDG_RUNTIME_DIR?.trim();
-  if (envRuntime) {
-    if (isTempPath(envRuntime, ctx.env, ctx.passwdHome)) {
-      return true;
-    }
-    const busPath = dbusUnixPath(ctx.env.DBUS_SESSION_BUS_ADDRESS);
-    if (busPath && !isPathInside(busPath, envRuntime) && isPathInside(busPath, "/run/user")) {
+  const busPath = dbusUnixPath(ctx.env.DBUS_SESSION_BUS_ADDRESS);
+  if (busPath && isPathInside(busPath, "/run/user")) {
+    if (!envRuntime || !isPathInside(busPath, envRuntime)) {
       return true;
     }
   }
   return false;
+}
+
+export function realUserSystemctlBlocked(ctx: SystemctlContext): string | null {
+  if (isTargetingRealUser(ctx.env, ctx.passwdHome) && shouldSkipSystemctl(ctx)) {
+    return "refusing to modify or remove real user systemd units while systemctl is skipped";
+  }
+  return null;
+}
+
+export function assertSafeInstallationBoundary(opts: { requireSystemctlForRealUser?: boolean } = {}): void {
+  const ctx = currentContext();
+  const boundary = installationBoundaryViolation({ env: ctx.env, passwdHome: ctx.passwdHome });
+  if (boundary) {
+    throw new Error(boundary);
+  }
+  if (opts.requireSystemctlForRealUser) {
+    const blocked = realUserSystemctlBlocked(ctx);
+    if (blocked) {
+      throw new Error(blocked);
+    }
+  }
 }
 
 function currentContext(): SystemctlContext {

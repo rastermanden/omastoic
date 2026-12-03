@@ -13,35 +13,14 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 
 bun_bin="$(command -v bun)"
+omarchy_bin="$(command -v omarchy || true)"
 
-# Isolate HOME, XDG dirs, runtime dir, D-Bus, and systemctl so tests never
-# touch the caller's real ~/.config or systemd --user units.
-run_tmp="$(mktemp -d "${TMPDIR:-/tmp}/omastoic-run-XXXXXX")"
-trap 'rm -rf "$run_tmp"' EXIT
-mkdir -p "$run_tmp/home" "$run_tmp/config/systemd/user" "$run_tmp/state" "$run_tmp/data" "$run_tmp/cache" "$run_tmp/runtime" "$run_tmp/bin"
-chmod 700 "$run_tmp/runtime"
-
-cat <<'EOF' > "$run_tmp/bin/systemctl"
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ -n ${OMASTOIC_SYSTEMCTL_GUARD_LOG:-} ]]; then
-  printf '%s\n' "$*" >> "$OMASTOIC_SYSTEMCTL_GUARD_LOG"
-fi
-printf 'omastoic: refusing systemctl in isolated test/harness environment: systemctl %s\n' "$*" >&2
-exit 126
-EOF
-chmod 755 "$run_tmp/bin/systemctl"
-
-export HOME="$run_tmp/home"
-export XDG_CONFIG_HOME="$run_tmp/config"
-export XDG_STATE_HOME="$run_tmp/state"
-export XDG_DATA_HOME="$run_tmp/data"
-export XDG_CACHE_HOME="$run_tmp/cache"
-export XDG_RUNTIME_DIR="$run_tmp/runtime"
-export SYSTEMD_UNIT_PATH="$run_tmp/config/systemd/user"
-export OMASTOIC_SYSTEMCTL_GUARD_DIR="$run_tmp/bin"
-export PATH="$run_tmp/bin:$PATH"
-unset DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE SYSTEMD_EXEC_PID NOTIFY_SOCKET
+# Isolate HOME, XDG dirs, runtime dir, D-Bus, display, and systemctl so tests
+# never touch the caller's real ~/.config or systemd --user units.
+# shellcheck source=scripts/isolate-env.sh
+source "$root/scripts/isolate-env.sh"
+omastoic_isolate_env "omastoic-run"
+trap 'rm -rf "$OMASTOIC_ISOLATED_ROOT"' EXIT
 
 # The suite includes tests/qml.test.ts, which lints the manifest's QML entry
 # points and runs Qt Quick interaction tests (failing closed in CI when Qt is missing).
@@ -61,8 +40,8 @@ for script in "${shell_scripts[@]}"; do
   bash -n "$script"
 done
 
-if command -v omarchy >/dev/null 2>&1; then
-  omarchy plugin validate "$root"
+if [[ -n $omarchy_bin ]]; then
+  "$omarchy_bin" plugin validate "$root"
 fi
 
 printf 'All portable plugin checks passed.\n'

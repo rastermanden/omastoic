@@ -16,31 +16,15 @@ elif command -v omarchy >/dev/null 2>&1; then
 fi
 
 if [[ -n $validator ]]; then
-  verify_tmp="$(mktemp -d "${TMPDIR:-/tmp}/omastoic-verify-XXXXXX")"
-  trap 'rm -rf "$verify_tmp"' EXIT
-  archive="$verify_tmp/archive"
-  mkdir -p "$archive" "$verify_tmp/home" "$verify_tmp/config/systemd/user" "$verify_tmp/state" "$verify_tmp/data" "$verify_tmp/cache" "$verify_tmp/runtime" "$verify_tmp/bin"
-  chmod 700 "$verify_tmp/runtime"
-  cat <<'EOF' > "$verify_tmp/bin/systemctl"
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'omastoic: refusing systemctl in isolated test/harness environment: systemctl %s\n' "$*" >&2
-exit 126
-EOF
-  chmod 755 "$verify_tmp/bin/systemctl"
+  # shellcheck source=scripts/isolate-env.sh
+  source "$root/scripts/isolate-env.sh"
+  omastoic_isolate_env "omastoic-verify"
+  trap 'rm -rf "$OMASTOIC_ISOLATED_ROOT"' EXIT
+  archive="$OMASTOIC_ISOLATED_ROOT/archive"
+  mkdir -p "$archive"
   # Agent skills are export-ignore, so the archive check does not lint vendored skills.
   git archive HEAD | tar -xf - -C "$archive"
-  env -u DBUS_SESSION_BUS_ADDRESS -u DBUS_STARTER_ADDRESS -u DBUS_STARTER_BUS_TYPE -u SYSTEMD_EXEC_PID -u NOTIFY_SOCKET \
-    HOME="$verify_tmp/home" \
-    XDG_CONFIG_HOME="$verify_tmp/config" \
-    XDG_STATE_HOME="$verify_tmp/state" \
-    XDG_DATA_HOME="$verify_tmp/data" \
-    XDG_CACHE_HOME="$verify_tmp/cache" \
-    XDG_RUNTIME_DIR="$verify_tmp/runtime" \
-    SYSTEMD_UNIT_PATH="$verify_tmp/config/systemd/user" \
-    OMASTOIC_NO_SYSTEMCTL=1 \
-    PATH="$verify_tmp/bin:$PATH" \
-    "$validator" plugin validate "$archive"
+  "$validator" plugin validate "$archive"
 fi
 
 printf 'verify: all checks passed.\n'

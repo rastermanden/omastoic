@@ -42,6 +42,8 @@ import { LEGACY_PLUGIN_ID, PLUGIN_ID } from "./plugin-id.ts";
 import { renderCanvasPng, themeForeground } from "./png.ts";
 import { parsePanelSizeCommand, readPanelSize, writePanelSize } from "./panel-size.ts";
 import {
+  assertSafeInstallationBoundary,
+  canonicalPath,
   checkedSystemctl,
   isTruthyEnv,
   isUnitActive,
@@ -115,6 +117,7 @@ const DISPLACED = join(STATE, "displaced.kind");
 const PANEL_SIZE_FILE = join(STATE, "panel-size.json");
 const PENDING_RELOAD = join(STATE, "pending-daemon-reload");
 const PENDING_PRUNE_RESTART = join(STATE, "pending-prune-restart");
+const CONFIG_ROOT_FILE = join(STATE, "config.root");
 
 async function bundledBook(): Promise<BundledQuote[]> {
   return indexBundled(parseQuotes(await Bun.file(join(ROOT, "data/quotes.tsv")).text()));
@@ -672,6 +675,7 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
   withBlock(await Bun.file(MENU).text().catch(() => "{\n}\n"));
   for (const [id, path, body, legacy] of artifacts) owned.check(id, path, body, legacy);
   try {
+    atomicWrite(CONFIG_ROOT_FILE, `${canonicalPath(CONFIG_HOME)}\n`);
     linkLauncher();
     let unitFilesChanged = false;
     let unitChanged = false;
@@ -2306,6 +2310,7 @@ async function configure(rest: string[]): Promise<number> {
     pendingRemoveAuthorSlug = checkedSlug.slug;
   }
 
+  assertSafeInstallationBoundary();
   return locked(STATE, async () => {
     let roster = await authors();
     let slugs = [...roster.keys()];
@@ -2939,6 +2944,7 @@ async function panelApply(raw: string): Promise<number> {
     pendingRemoveAuthorSlug = checkedSlug.slug;
   }
 
+  assertSafeInstallationBoundary();
   return locked(STATE, async () => {
     let roster = await authors();
     let slugs = [...roster.keys()];
@@ -3683,6 +3689,7 @@ async function main(): Promise<number> {
           console.error(`omastoic: ${parsed.error}`);
           return 1;
         }
+        assertSafeInstallationBoundary();
         writePanelSize(PANEL_SIZE_FILE, parsed.size);
         console.log(JSON.stringify(parsed.size));
         return 0;
@@ -3742,7 +3749,11 @@ try {
   const command = argv[0];
   // `config` and `panel apply` acquire `locked(STATE, ...)` themselves after
   // any portrait image conversion or interactive prompt completes.
-  const mutating = ["on", "off", "toggle", "next", "preview", "setup", "install", "uninstall"].includes(command);
+  const unitLifecycle = ["on", "off", "toggle", "setup", "install", "uninstall"].includes(command);
+  const mutating = unitLifecycle || ["next", "preview"].includes(command);
+  if (mutating || command === "daemon") {
+    assertSafeInstallationBoundary({ requireSystemctlForRealUser: unitLifecycle });
+  }
   process.exit(await (mutating ? locked(STATE, main) : main()));
 } catch (error) {
   console.error(`omastoic: ${(error as Error).message}`);

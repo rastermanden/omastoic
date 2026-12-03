@@ -59,7 +59,7 @@ is_path_inside() {
 
 is_temp_path() {
   local target="$1" pw_home="${2:-}" env_tmp
-  if is_path_inside "$target" "/tmp" || is_path_inside "$target" "/var/tmp"; then
+  if is_path_inside "$target" "/tmp" || is_path_inside "$target" "/var/tmp" || is_path_inside "$target" "/dev/shm"; then
     return 0
   fi
   env_tmp=$(trim_env "${TMPDIR:-}")
@@ -107,11 +107,151 @@ systemd_dir_escapes_real_user() {
     return 1
   fi
   local real_systemd="$real_config/systemd" probe
-  for probe in "$effective_config/systemd" "$effective_config/systemd/user" "$effective_config/systemd/user/omastoic.service"; do
+  for probe in \
+    "$effective_config/systemd" \
+    "$effective_config/systemd/user" \
+    "$effective_config/systemd/user/omastoic.service" \
+    "$effective_config/systemd/user/omastoic-prune.service" \
+    "$effective_config/systemd/user/omastoic-prune.path"; do
     if [[ -e $probe || -L $probe ]] && is_path_inside "$probe" "$real_systemd"; then
       return 0
     fi
   done
+  return 1
+}
+
+read_recorded_config_root() {
+  local state_dir="$1" raw
+  [[ -n $state_dir && -f "$state_dir/config.root" ]] || return 1
+  raw=$(trim_env "$(< "$state_dir/config.root")")
+  [[ -n $raw ]] || return 1
+  canonical_path "$raw"
+}
+
+has_installation_state() {
+  local state_dir="$1" rel
+  [[ -n $state_dir ]] || return 1
+  for rel in installed launcher.target owned/unit owned/prune-unit owned/prune-path owned/prune-script; do
+    if [[ -e "$state_dir/$rel" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_targeting_real_user() {
+  local pw_home="${1:-}" env_home="${2:-}" eff_config="${3:-}" eff_state="${4:-}" eff_data="${5:-}"
+  [[ -n $pw_home ]] || return 1
+  local real_home home_canon p
+  real_home=$(canonical_path "$pw_home")
+  home_canon=""
+  if [[ -n $env_home ]]; then
+    home_canon=$(canonical_path "$env_home")
+  fi
+  if [[ -n $home_canon && $home_canon == "$real_home" ]]; then
+    return 0
+  fi
+  for p in "$eff_config" "$eff_state" "$eff_data"; do
+    [[ -n $p ]] || continue
+    if is_path_inside "$p" "$real_home"; then
+      if [[ -z $home_canon ]] || ! is_path_inside "$p" "$home_canon"; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+installation_boundary_violation() {
+  local pw_home="${1:-}" env_home="${2:-}" eff_config="${3:-}" eff_state="${4:-}" eff_data="${5:-}" require_owner="${6:-0}"
+  if [[ -n $pw_home && -n $eff_config ]] && systemd_dir_escapes_real_user "$eff_config" "$pw_home" "$env_home"; then
+    printf '%s' "refusing to modify files when systemd unit paths resolve into the real user's ~/.config/systemd"
+    return 0
+  fi
+
+  local recorded_config="" config_canon=""
+  recorded_config=$(read_recorded_config_root "$eff_state" || true)
+  if [[ -n $eff_config ]]; then
+    config_canon=$(canonical_path "$eff_config")
+  fi
+
+  if [[ -z $pw_home ]]; then
+    if [[ -n $recorded_config && -n $config_canon && $recorded_config != "$config_canon" ]]; then
+      printf '%s' "refusing to modify state owned by a different XDG_CONFIG_HOME"
+      return 0
+    fi
+    return 1
+  fi
+
+  local real_home home_canon="" same_home=0
+  real_home=$(canonical_path "$pw_home")
+  if [[ -n $env_home ]]; then
+    home_canon=$(canonical_path "$env_home")
+    if [[ $home_canon == "$real_home" ]]; then
+      same_home=1
+    fi
+  fi
+
+  if [[ $same_home -eq 0 ]]; then
+    local label p
+    for pair in "XDG_CONFIG_HOME:$eff_config" "XDG_STATE_HOME:$eff_state" "XDG_DATA_HOME:$eff_data"; do
+      label="${pair%%:*}"
+      p="${pair#*:}"
+      [[ -n $p ]] || continue
+      if is_path_inside "$p" "$real_home"; then
+        if [[ -z $home_canon ]] || ! is_path_inside "$p" "$home_canon"; then
+          printf 'refusing to modify real user %s from an isolated HOME' "$label"
+          return 0
+        fi
+      fi
+    done
+    if [[ -n $recorded_config && -n $config_canon && $recorded_config != "$config_canon" ]]; then
+      printf '%s' "refusing to modify state owned by a different XDG_CONFIG_HOME"
+      return 0
+    fi
+    return 1
+  fi
+
+  if [[ -z $eff_config ]] || ! is_path_inside "$eff_config" "$real_home"; then
+    printf '%s' "refusing to use an XDG_CONFIG_HOME outside the real user HOME"
+    return 0
+  fi
+  if [[ -z $eff_state ]] || ! is_path_inside "$eff_state" "$real_home"; then
+    printf '%s' "refusing to use an XDG_STATE_HOME outside the real user HOME"
+    return 0
+  fi
+  if [[ -z $eff_data ]] || ! is_path_inside "$eff_data" "$real_home"; then
+    printf '%s' "refusing to use an XDG_DATA_HOME outside the real user HOME"
+    return 0
+  fi
+  if is_path_inside "$eff_config" "$real_home/.cache"; then
+    printf '%s' "refusing to use a cache directory as XDG_CONFIG_HOME with the real user HOME"
+    return 0
+  fi
+  if [[ -n $recorded_config && $recorded_config != "$config_canon" ]]; then
+    printf '%s' "refusing to modify real user state owned by a different XDG_CONFIG_HOME"
+    return 0
+  fi
+
+  local default_real_config
+  default_real_config=$(canonical_path "$real_home/.config")
+  if [[ -z $recorded_config && $config_canon != "$default_real_config" ]]; then
+    local default_has_real=0 config_has_unit=0
+    if [[ -e "$default_real_config/systemd/user/omastoic.service" || -e "$default_real_config/omarchy/plugins/io.github.rastermanden.omastoic" || -e "$default_real_config/omarchy/plugins/omastoic" ]]; then
+      default_has_real=1
+    fi
+    if [[ -e "$config_canon/systemd/user/omastoic.service" ]]; then
+      config_has_unit=1
+    fi
+    if has_installation_state "$eff_state" && [[ $default_has_real -eq 1 || $config_has_unit -eq 0 ]]; then
+      printf '%s' "refusing to modify existing real user installation from a different XDG_CONFIG_HOME"
+      return 0
+    fi
+    if [[ $require_owner -eq 1 && $config_has_unit -eq 0 ]]; then
+      printf '%s' "refusing cleanup for an unrecorded non-default XDG_CONFIG_HOME under the real user HOME"
+      return 0
+    fi
+  fi
   return 1
 }
 
@@ -132,25 +272,29 @@ should_skip_systemctl() {
   if [[ -n $pw_home && $(canonical_path "$env_home") != "$(canonical_path "$pw_home")" ]]; then
     return 0
   fi
-  local env_config effective_config
+  local env_config effective_config effective_state effective_data
   env_config=$(trim_env "${XDG_CONFIG_HOME:-}")
   effective_config="${env_config:-$env_home/.config}"
+  effective_state="$(trim_env "${XDG_STATE_HOME:-}")"
+  effective_state="${effective_state:-$env_home/.local/state}/omastoic"
+  effective_data="$(trim_env "${XDG_DATA_HOME:-}")"
+  effective_data="${effective_data:-$env_home/.local/share}"
+  if installation_boundary_violation "$pw_home" "$env_home" "$effective_config" "$effective_state" "$effective_data" 0 >/dev/null; then
+    return 0
+  fi
   if [[ -n $env_config ]] && is_temp_path "$env_config" "$pw_home"; then
     if [[ -z $pw_home ]] || ! is_path_inside "$env_config" "$pw_home"; then
       return 0
     fi
   fi
-  if systemd_dir_escapes_real_user "$effective_config" "$pw_home" "$env_home"; then
-    return 0
-  fi
   local env_runtime bus_path
   env_runtime=$(trim_env "${XDG_RUNTIME_DIR:-}")
-  if [[ -n $env_runtime ]]; then
-    if is_temp_path "$env_runtime" "$pw_home"; then
-      return 0
-    fi
-    bus_path=$(dbus_unix_path "${DBUS_SESSION_BUS_ADDRESS:-}" || true)
-    if [[ -n $bus_path ]] && ! is_path_inside "$bus_path" "$env_runtime" && is_path_inside "$bus_path" "/run/user"; then
+  if [[ -n $env_runtime ]] && is_temp_path "$env_runtime" "$pw_home"; then
+    return 0
+  fi
+  bus_path=$(dbus_unix_path "${DBUS_SESSION_BUS_ADDRESS:-}" || true)
+  if [[ -n $bus_path ]] && is_path_inside "$bus_path" "/run/user"; then
+    if [[ -z $env_runtime ]] || ! is_path_inside "$bus_path" "$env_runtime"; then
       return 0
     fi
   fi
@@ -173,21 +317,13 @@ unit_needs_disable() {
   esac
 }
 
-# Refuse to tear down the real user's service, launcher, or state when invoked
-# from a split/temp shell whose config dir symlinks systemd into the real user's
-# ~/.config/systemd or uses a temp XDG_CONFIG_HOME alongside real HOME/STATE.
+# Refuse to tear down real user units, launcher, or state when HOME/CONFIG/STATE/DATA
+# disagree, escape through symlinked systemd paths, or mismatch recorded ownership.
 _pw_home=$(passwd_home)
 _env_home=$(trim_env "${HOME:-}")
-_env_config=$(trim_env "${XDG_CONFIG_HOME:-}")
-if systemd_dir_escapes_real_user "$CONFIG" "$_pw_home" "$_env_home"; then
-  exit 0
-fi
-if [[ -n $_env_config && -n $_pw_home && -n $_env_home ]] \
-  && [[ $(canonical_path "$_env_home") == "$(canonical_path "$_pw_home")" ]] \
-  && is_temp_path "$_env_config" "$_pw_home" \
-  && ! is_path_inside "$_env_config" "$_pw_home" \
-  && is_path_inside "$STATE" "$_pw_home"; then
-  exit 0
+if _boundary_err=$(installation_boundary_violation "$_pw_home" "$_env_home" "$CONFIG" "$STATE" "$DATA" 1); then
+  echo "omastoic: $_boundary_err" >&2
+  exit 1
 fi
 
 installed() { [[ -e $PLUGIN_DIR || -e $LEGACY_DIR ]]; }
@@ -211,6 +347,12 @@ if installed && active; then exit 0; fi
 # Let a checkout/remove+add or an atomic config replacement settle.
 sleep 2
 if installed && active; then exit 0; fi
+
+# Never delete real user units, launcher, or ownership records when systemctl is skipped.
+if is_targeting_real_user "$_pw_home" "$_env_home" "$CONFIG" "$STATE" "$DATA" && should_skip_systemctl; then
+  echo "omastoic: refusing to modify or remove real user systemd units while systemctl is skipped" >&2
+  exit 1
+fi
 
 mkdir -p "$STATE"
 exec 9>"$STATE/transaction.flock"

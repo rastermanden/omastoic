@@ -82,6 +82,7 @@ export function createIsolatedEnv(opts: IsolatedEnvOptions = {}): IsolatedEnv {
   env.XDG_CACHE_HOME = cache;
   env.XDG_RUNTIME_DIR = runtime;
   env.SYSTEMD_UNIT_PATH = systemdUserDir;
+  env.OMASTOIC_TEST_ISOLATED = "1";
 
   if (guardPath) {
     env.OMASTOIC_SYSTEMCTL_GUARD_DIR = bin;
