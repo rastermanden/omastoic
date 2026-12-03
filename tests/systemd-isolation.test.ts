@@ -125,6 +125,7 @@ function runInBwrap(opts: {
   hostPasswdHome: string;
   command: string[];
   env: Record<string, string>;
+  roBinds?: Array<[string, string]>;
 }) {
   const uid = process.getuid!();
   // Bind simHome onto hostPasswdHome BEFORE binding scratch/src/bun under /tmp
@@ -140,8 +141,11 @@ function runInBwrap(opts: {
     "--bind", opts.scratch, BWRAP_WORK,
     "--ro-bind", root, BWRAP_SRC,
     "--ro-bind", realpathSync(process.execPath), BWRAP_BUN,
-    "--clearenv",
   ];
+  for (const [src, dst] of opts.roBinds ?? []) {
+    args.push("--ro-bind", src, dst);
+  }
+  args.push("--clearenv");
   for (const [k, v] of Object.entries(opts.env)) {
     args.push("--setenv", k, v);
   }
@@ -279,11 +283,7 @@ test("MUST-FIX 1 & 2 (unit): installationBoundaryViolation covers symlink escape
   }
 });
 
-test("MUST-FIX 1 & 2 (bwrap): CLI refuses setup, uninstall, off, and on for symlinked systemd and counterexample split envs", () => {
-  if (!HAS_BWRAP) {
-    console.log("skipping bwrap CLI boundary test: bwrap unavailable");
-    return;
-  }
+test.skipIf(!HAS_BWRAP)("MUST-FIX 1 & 2 (bwrap): CLI refuses setup, uninstall, off, and on for symlinked systemd and counterexample split envs", () => {
   const hostPasswdHome = readPasswdHomedir()!;
   const scratch = mkdtempSync(join(tmpdir(), "omastoic-mf1-"));
   try {
@@ -546,73 +546,104 @@ test("MUST-FIX 3: prune.sh and CLI uninstall/off refuse and retain real unit fil
     s.cleanup();
   }
 
-  // 2. CLI uninstall/off and prune.sh inside hermetic bwrap with real /usr/bin/systemctl and temp runtime / NODE_ENV=test / OMASTOIC_NO_SYSTEMCTL=1.
-  if (HAS_BWRAP) {
-    const hostPasswdHome = readPasswdHomedir()!;
-    const scratch = mkdtempSync(join(tmpdir(), "omastoic-mf3-bwrap-"));
-    try {
-      const simHome = join(scratch, "sim-home");
-      const stubBin = join(scratch, "stubs");
-      const runtimeDir = join(scratch, "temp-runtime");
-      mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-      makeStubBin(stubBin, "none");
+  // 2. Non-bwrap CLI uninstall/off refusal coverage using sandbox + refusing systemctl shim
+  // so uninstall/off retention guarantees are always verified even on hosts without bwrap.
+  const cliSandbox = sandbox();
+  try {
+    expect((await cliSandbox.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
+    const unitPath = join(cliSandbox.config, "systemd/user/omastoic.service");
+    const unitBefore = readFileSync(unitPath, "utf8");
+    const guardBin = join(cliSandbox.home, "guard-cli-mf3");
+    const guardLog = join(cliSandbox.home, "guard-cli-mf3.log");
+    writeSystemctlGuard(guardBin);
+    writeFile(guardLog, "");
+    rmSync(join(cliSandbox.bin, "systemctl"), { force: true });
 
-      const install = seedRealInstallation(simHome, {
-        withConfigRoot: true,
-        recordedConfigDir: join(hostPasswdHome, ".config"),
+    for (const cmd of [["off"], ["uninstall"]]) {
+      const res = await cliSandbox.cli(cmd, {
+        PATH: `${guardBin}:${cliSandbox.env.PATH}`,
+        OMASTOIC_NO_SYSTEMCTL: "",
+        OMASTOIC_SYSTEMCTL_GUARD_LOG: guardLog,
       });
-      writeFile(join(simHome, ".config/omarchy/shell.json"), '{"plugins":[]}\n');
-      rmSync(join(simHome, ".config/omarchy/plugins/io.github.rastermanden.omastoic"), { recursive: true, force: true });
-
-      for (const [label, extraEnv] of [
-        ["temp XDG_RUNTIME_DIR", { XDG_RUNTIME_DIR: `${BWRAP_WORK}/temp-runtime`, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "", BUN_ENV: "" }],
-        ["NODE_ENV=test", { XDG_RUNTIME_DIR: FAKE_RUNTIME_DIR, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "test", BUN_ENV: "" }],
-        ["OMASTOIC_NO_SYSTEMCTL=1", { XDG_RUNTIME_DIR: FAKE_RUNTIME_DIR, OMASTOIC_NO_SYSTEMCTL: "1", NODE_ENV: "", BUN_ENV: "" }],
-        ["unset XDG_RUNTIME_DIR + /run/user bus", { XDG_RUNTIME_DIR: "", DBUS_SESSION_BUS_ADDRESS: FAKE_REAL_BUS, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "", BUN_ENV: "" }],
-      ] as const) {
-        for (const cmd of [
-          [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
-          [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "off"],
-          ["bash", `${BWRAP_SRC}/scripts/prune.sh`],
-        ]) {
-          const res = runInBwrap({
-            scratch,
-            simHome,
-            hostPasswdHome,
-            command: cmd,
-            env: {
-              HOME: hostPasswdHome,
-              XDG_CONFIG_HOME: join(hostPasswdHome, ".config"),
-              XDG_STATE_HOME: join(hostPasswdHome, ".local/state"),
-              XDG_DATA_HOME: join(hostPasswdHome, ".local/share"),
-              XDG_CACHE_HOME: join(hostPasswdHome, ".cache"),
-              PATH: `${BWRAP_WORK}/stubs:/usr/bin:/bin`,
-              ...extraEnv,
-            },
-          });
-          expect(res.code, `${cmd.join(" ")} (${label}) must refuse: ${res.stdout}\n${res.stderr}`).not.toBe(0);
-          expect(res.stderr, `${cmd.join(" ")} (${label}) stderr`).toContain("refusing");
-          install.assertIntact();
-        }
-      }
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
+      expect(res.code, `cli ${cmd.join(" ")} with refusing shim must fail closed: ${res.stderr}`).not.toBe(0);
+      expect(res.stderr).toContain("refusing systemctl");
+      expect(existsSync(unitPath)).toBe(true);
+      expect(readFileSync(unitPath, "utf8")).toBe(unitBefore);
+      expect(existsSync(join(cliSandbox.state, "owned/unit"))).toBe(true);
     }
+    expect(readFileSync(guardLog, "utf8")).toContain("disable --now omastoic.service");
+  } finally {
+    cliSandbox.cleanup();
   }
 }, 25000);
 
-test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG_CONFIG_HOME, and dbus-run-session work cleanly (bwrap)", () => {
-  if (!HAS_BWRAP) {
-    console.log("skipping bwrap production-behavior test: bwrap unavailable");
-    return;
+test.skipIf(!HAS_BWRAP)("MUST-FIX 3 (bwrap): CLI uninstall/off and prune.sh refuse with real /usr/bin/systemctl when systemctl is skipped for real config", () => {
+  const hostPasswdHome = readPasswdHomedir()!;
+  const scratch = mkdtempSync(join(tmpdir(), "omastoic-mf3-bwrap-"));
+  try {
+    const simHome = join(scratch, "sim-home");
+    const stubBin = join(scratch, "stubs");
+    const runtimeDir = join(scratch, "temp-runtime");
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    makeStubBin(stubBin, "none");
+
+    const install = seedRealInstallation(simHome, {
+      withConfigRoot: true,
+      recordedConfigDir: join(hostPasswdHome, ".config"),
+    });
+    writeFile(join(simHome, ".config/omarchy/shell.json"), '{"plugins":[]}\n');
+    rmSync(join(simHome, ".config/omarchy/plugins/io.github.rastermanden.omastoic"), { recursive: true, force: true });
+
+    for (const [label, extraEnv] of [
+      ["temp XDG_RUNTIME_DIR", { XDG_RUNTIME_DIR: `${BWRAP_WORK}/temp-runtime`, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "", BUN_ENV: "" }],
+      ["NODE_ENV=test", { XDG_RUNTIME_DIR: FAKE_RUNTIME_DIR, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "test", BUN_ENV: "" }],
+      ["OMASTOIC_NO_SYSTEMCTL=1", { XDG_RUNTIME_DIR: FAKE_RUNTIME_DIR, OMASTOIC_NO_SYSTEMCTL: "1", NODE_ENV: "", BUN_ENV: "" }],
+      ["unset XDG_RUNTIME_DIR + /run/user bus", { XDG_RUNTIME_DIR: "", DBUS_SESSION_BUS_ADDRESS: FAKE_REAL_BUS, OMASTOIC_NO_SYSTEMCTL: "", NODE_ENV: "", BUN_ENV: "" }],
+    ] as const) {
+      for (const cmd of [
+        [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
+        [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "off"],
+        ["bash", `${BWRAP_SRC}/scripts/prune.sh`],
+      ]) {
+        const res = runInBwrap({
+          scratch,
+          simHome,
+          hostPasswdHome,
+          command: cmd,
+          env: {
+            HOME: hostPasswdHome,
+            XDG_CONFIG_HOME: join(hostPasswdHome, ".config"),
+            XDG_STATE_HOME: join(hostPasswdHome, ".local/state"),
+            XDG_DATA_HOME: join(hostPasswdHome, ".local/share"),
+            XDG_CACHE_HOME: join(hostPasswdHome, ".cache"),
+            PATH: `${BWRAP_WORK}/stubs:/usr/bin:/bin`,
+            ...extraEnv,
+          },
+        });
+        expect(res.code, `${cmd.join(" ")} (${label}) must refuse: ${res.stdout}\n${res.stderr}`).not.toBe(0);
+        expect(res.stderr, `${cmd.join(" ")} (${label}) stderr`).toContain("refusing");
+        install.assertIntact();
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
+}, 25000);
+
+test.skipIf(!HAS_BWRAP || !existsSync("/usr/bin/systemctl"))("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG_CONFIG_HOME, and dbus-run-session work cleanly through real /usr/bin/systemctl path (bwrap)", () => {
   const hostPasswdHome = readPasswdHomedir()!;
   for (const mode of ["default", "custom-xdg"] as const) {
     const scratch = mkdtempSync(join(tmpdir(), `omastoic-prod-${mode}-`));
     try {
       const simHome = join(scratch, "sim-home");
       const stubBin = join(scratch, "stubs");
-      makeStubBin(stubBin, "mock");
+      const mockBinDir = join(scratch, "mock-sys");
+      makeStubBin(stubBin, "none");
+      makeStubBin(mockBinDir, "mock");
+      // Bind the recording mock directly over /usr/bin/systemctl so isSystemBinaryPath()
+      // returns true and the full shouldSkipSystemctl() system-binary guard runs.
+      const roBinds: Array<[string, string]> = [[join(mockBinDir, "systemctl"), "/usr/bin/systemctl"]];
+
       const relConfig = mode === "default" ? ".config" : ".xdg/config";
       const cfgDir = join(hostPasswdHome, relConfig);
       writeFile(join(simHome, relConfig, "omarchy/plugins/io.github.rastermanden.omastoic/manifest.json"), '{"id":"io.github.rastermanden.omastoic"}\n');
@@ -635,26 +666,31 @@ test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG
         scratch,
         simHome,
         hostPasswdHome,
+        roBinds,
         command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "setup", "--on-first", "--quiet"],
         env,
       });
       expect(setupRes.code, `${mode} setup failed: ${setupRes.stderr}`).toBe(0);
       expect(readFileSync(join(simHome, ".local/state/omastoic/config.root"), "utf8").trim()).toBe(canonicalPath(cfgDir));
       expect(existsSync(join(simHome, relConfig, "systemd/user/omastoic.service"))).toBe(true);
+      expect(readFileSync(join(simHome, "systemctl.log"), "utf8")).toContain("enable --now omastoic.service");
 
       const offRes = runInBwrap({
         scratch,
         simHome,
         hostPasswdHome,
+        roBinds,
         command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "off"],
         env,
       });
       expect(offRes.code, `${mode} off failed: ${offRes.stderr}`).toBe(0);
+      expect(readFileSync(join(simHome, "systemctl.log"), "utf8")).toContain("disable --now omastoic.service");
 
       const onRes = runInBwrap({
         scratch,
         simHome,
         hostPasswdHome,
+        roBinds,
         command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "on"],
         env,
       });
@@ -664,6 +700,7 @@ test("Production behavior preserved: default HOME+XDG, owned custom non-temp XDG
         scratch,
         simHome,
         hostPasswdHome,
+        roBinds,
         command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
         env,
       });
@@ -775,4 +812,218 @@ test("SHOULD-FIX 1, 3 & NIT: package.json test script, bunfig preload, shared sc
   expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
   expect(process.env.OMASTOIC_SYSTEMCTL_GUARD_DIR).toBeTruthy();
   expect(Bun.which("systemctl")).toBe(join(process.env.OMASTOIC_SYSTEMCTL_GUARD_DIR!, "systemctl"));
+
+  const runScriptText = readFileSync(join(root, "tests/run"), "utf8");
+  expect(runScriptText).toContain("process.execPath");
+});
+
+test.skipIf(!HAS_BWRAP)("NEW MUST-1 (bwrap): real HOME + all-split XDG under ~/temp-shell AND pre-setup default real evidence refuse without touching real install", () => {
+  const hostPasswdHome = readPasswdHomedir()!;
+
+  // (a) Real HOME + XDG_CONFIG_HOME/XDG_STATE_HOME/XDG_DATA_HOME all under ~/temp-shell against existing real install.
+  const scratchA = mkdtempSync(join(tmpdir(), "omastoic-r2-m1a-"));
+  try {
+    const simHome = join(scratchA, "sim-home");
+    const stubBin = join(scratchA, "stubs");
+    const guardLog = join(scratchA, "guard.log");
+    const runtimeDir = join(scratchA, "runtime");
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    makeStubBin(stubBin, "guard");
+
+    const realInstall = seedRealInstallation(simHome, {
+      withConfigRoot: true,
+      recordedConfigDir: join(hostPasswdHome, ".config"),
+    });
+    writeFile(join(simHome, "temp-shell/.config/omarchy/shell.json"), '{"plugins":[]}\n');
+
+    const splitEnv: Record<string, string> = {
+      HOME: hostPasswdHome,
+      XDG_CONFIG_HOME: join(hostPasswdHome, "temp-shell/.config"),
+      XDG_STATE_HOME: join(hostPasswdHome, "temp-shell/.state"),
+      XDG_DATA_HOME: join(hostPasswdHome, "temp-shell/.data"),
+      XDG_CACHE_HOME: join(hostPasswdHome, "temp-shell/.cache"),
+      XDG_RUNTIME_DIR: `${BWRAP_WORK}/runtime`,
+      OMASTOIC_SYSTEMCTL_GUARD_LOG: `${BWRAP_WORK}/guard.log`,
+      PATH: `${BWRAP_WORK}/stubs:/usr/bin:/bin`,
+    };
+
+    for (const cmd of [
+      [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "setup", "--on-first", "--quiet"],
+      [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "uninstall"],
+      [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "off"],
+      ["bash", `${BWRAP_SRC}/scripts/prune.sh`],
+    ]) {
+      writeFile(guardLog, "");
+      const res = runInBwrap({ scratch: scratchA, simHome, hostPasswdHome, command: cmd, env: splitEnv });
+      expect(res.code, `all-split ${cmd.join(" ")} must refuse: ${res.stdout}\n${res.stderr}`).not.toBe(0);
+      expect(res.stderr, `all-split ${cmd.join(" ")} stderr`).toContain("refusing");
+      expect(readFileSync(guardLog, "utf8")).toBe("");
+      realInstall.assertIntact();
+    }
+  } finally {
+    rmSync(scratchA, { recursive: true, force: true });
+  }
+
+  // (b) Real HOME with default ~/.config/omarchy/plugins/... and shell.json (hasState === false)
+  // must refuse `XDG_CONFIG_HOME=~/temp-shell/.config omastoic setup --on-first` and NOT write real config.root.
+  const scratchB = mkdtempSync(join(tmpdir(), "omastoic-r2-m1b-"));
+  try {
+    const simHome = join(scratchB, "sim-home");
+    const stubBin = join(scratchB, "stubs");
+    const guardLog = join(scratchB, "guard.log");
+    const runtimeDir = join(scratchB, "runtime");
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    makeStubBin(stubBin, "guard");
+
+    writeFile(join(simHome, ".config/omarchy/plugins/io.github.rastermanden.omastoic/manifest.json"), '{"id":"io.github.rastermanden.omastoic"}\n');
+    writeFile(join(simHome, ".config/omarchy/shell.json"), '{"plugins":[{"id":"io.github.rastermanden.omastoic","enabled":true}]}\n');
+    writeFile(guardLog, "");
+
+    const res = runInBwrap({
+      scratch: scratchB,
+      simHome,
+      hostPasswdHome,
+      command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "setup", "--on-first", "--quiet"],
+      env: {
+        HOME: hostPasswdHome,
+        XDG_CONFIG_HOME: join(hostPasswdHome, "temp-shell/.config"),
+        XDG_STATE_HOME: join(hostPasswdHome, ".local/state"),
+        XDG_DATA_HOME: join(hostPasswdHome, ".local/share"),
+        XDG_CACHE_HOME: join(hostPasswdHome, ".cache"),
+        XDG_RUNTIME_DIR: `${BWRAP_WORK}/runtime`,
+        OMASTOIC_SYSTEMCTL_GUARD_LOG: `${BWRAP_WORK}/guard.log`,
+        PATH: `${BWRAP_WORK}/stubs:/usr/bin:/bin`,
+      },
+    });
+    expect(res.code, `pre-setup split must refuse: ${res.stdout}\n${res.stderr}`).not.toBe(0);
+    expect(res.stderr).toContain("refusing");
+    expect(readFileSync(guardLog, "utf8")).toBe("");
+    expect(existsSync(join(simHome, ".local/state/omastoic/config.root"))).toBe(false);
+    expect(existsSync(join(simHome, ".local/state/omastoic"))).toBe(false);
+    expect(existsSync(join(simHome, ".local/bin/omastoic"))).toBe(false);
+  } finally {
+    rmSync(scratchB, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!HAS_BWRAP)("NEW MUST-2 (bwrap): Stow-style ~/.config/systemd/user -> ~/dotfiles/systemd-user escape from isolated HOME is refused and dotfiles stay byte-identical", () => {
+  const hostPasswdHome = readPasswdHomedir()!;
+  const scratch = mkdtempSync(join(tmpdir(), "omastoic-r2-m2-"));
+  try {
+    const simHome = join(scratch, "sim-home");
+    const stubBin = join(scratch, "stubs");
+    const guardLog = join(scratch, "guard.log");
+    const runtimeDir = join(scratch, "runtime");
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    makeStubBin(stubBin, "guard");
+
+    const dotfilesSystemd = join(simHome, "dotfiles/systemd-user");
+    const existingUnit = "[Unit]\nDescription=Stow-managed real service\n";
+    writeFile(join(dotfilesSystemd, "omastoic.service"), existingUnit);
+    mkdirSync(join(simHome, ".config/systemd"), { recursive: true });
+    symlinkSync(join(hostPasswdHome, "dotfiles/systemd-user"), join(simHome, ".config/systemd/user"));
+
+    // Isolated HOME whose .config/systemd/user symlinks to real ~/.config/systemd/user (which chains to ~/dotfiles/systemd-user).
+    const isoHome = join(scratch, "iso");
+    mkdirSync(join(isoHome, ".config/systemd"), { recursive: true });
+    symlinkSync(join(hostPasswdHome, ".config/systemd/user"), join(isoHome, ".config/systemd/user"));
+    writeFile(join(isoHome, ".config/omarchy/shell.json"), '{"plugins":[]}\n');
+
+    const env: Record<string, string> = {
+      HOME: `${BWRAP_WORK}/iso`,
+      XDG_CONFIG_HOME: `${BWRAP_WORK}/iso/.config`,
+      XDG_STATE_HOME: `${BWRAP_WORK}/iso/.state`,
+      XDG_DATA_HOME: `${BWRAP_WORK}/iso/.data`,
+      XDG_CACHE_HOME: `${BWRAP_WORK}/iso/.cache`,
+      XDG_RUNTIME_DIR: `${BWRAP_WORK}/runtime`,
+      OMASTOIC_NO_SYSTEMCTL: "1",
+      OMASTOIC_SYSTEMCTL_GUARD_LOG: `${BWRAP_WORK}/guard.log`,
+      PATH: `${BWRAP_WORK}/stubs:/usr/bin:/bin`,
+    };
+
+    for (const cmd of [
+      [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, "setup", "--on-first", "--quiet"],
+      ["bash", `${BWRAP_SRC}/scripts/prune.sh`],
+    ]) {
+      writeFile(guardLog, "");
+      const res = runInBwrap({ scratch, simHome, hostPasswdHome, command: cmd, env });
+      expect(res.code, `stow escape ${cmd.join(" ")} must refuse: ${res.stdout}\n${res.stderr}`).not.toBe(0);
+      expect(res.stderr).toContain("refusing");
+      expect(readFileSync(guardLog, "utf8")).toBe("");
+      expect(readFileSync(join(dotfilesSystemd, "omastoic.service"), "utf8")).toBe(existingUnit);
+      expect(existsSync(join(dotfilesSystemd, "omastoic-prune.service"))).toBe(false);
+      expect(existsSync(join(dotfilesSystemd, "omastoic-prune.path"))).toBe(false);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!HAS_BWRAP)("NEW MUST-3 (bwrap): bare `bun test` isolates C environ via bunfig preload so Bun.which('systemctl') resolves to the temp shim", () => {
+  const hostPasswdHome = readPasswdHomedir()!;
+  const scratch = mkdtempSync(join(tmpdir(), "omastoic-r2-m3-"));
+  try {
+    const simHome = join(scratch, "sim-home");
+    mkdirSync(simHome, { recursive: true });
+    const res = runInBwrap({
+      scratch,
+      simHome,
+      hostPasswdHome,
+      command: [
+        "bash",
+        "-c",
+        `cd ${BWRAP_SRC} && ${BWRAP_BUN} test tests/systemd-isolation.test.ts --test-name-pattern "SHOULD-FIX 1, 3 & NIT"`,
+      ],
+      env: {
+        HOME: hostPasswdHome,
+        DBUS_SESSION_BUS_ADDRESS: FAKE_REAL_BUS,
+        DISPLAY: ":99",
+        WAYLAND_DISPLAY: "wayland-99",
+        PATH: "/usr/bin:/bin",
+      },
+    });
+    expect(res.code, `bare bun test failed:\n${res.stdout}\n${res.stderr}`).toBe(0);
+    expect(`${res.stdout}\n${res.stderr}`).toContain("1 pass");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!HAS_BWRAP)("NEW SHOULD-1 (bwrap): read-only `config --list` and `--list --plain` succeed on split XDG_CONFIG_HOME without creating $STATE", () => {
+  const hostPasswdHome = readPasswdHomedir()!;
+  const scratch = mkdtempSync(join(tmpdir(), "omastoic-r2-s1-"));
+  try {
+    const simHome = join(scratch, "sim-home");
+    const stubBin = join(scratch, "stubs");
+    const runtimeDir = join(scratch, "runtime");
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    makeStubBin(stubBin, "guard");
+    mkdirSync(join(simHome, ".config"), { recursive: true });
+
+    const env: Record<string, string> = {
+      HOME: hostPasswdHome,
+      XDG_CONFIG_HOME: `${BWRAP_WORK}/external-config`,
+      XDG_STATE_HOME: join(hostPasswdHome, ".local/state"),
+      XDG_DATA_HOME: join(hostPasswdHome, ".local/share"),
+      XDG_CACHE_HOME: join(hostPasswdHome, ".cache"),
+      XDG_RUNTIME_DIR: `${BWRAP_WORK}/runtime`,
+      PATH: `${BWRAP_WORK}/stubs:/usr/bin:/bin`,
+    };
+
+    for (const args of [["config", "--list"], ["config", "--list", "--plain"]]) {
+      const res = runInBwrap({
+        scratch,
+        simHome,
+        hostPasswdHome,
+        command: [BWRAP_BUN, `${BWRAP_SRC}/src/cli.ts`, ...args],
+        env,
+      });
+      expect(res.code, `${args.join(" ")} failed: ${res.stderr}`).toBe(0);
+      expect(res.stderr).toBe("");
+      expect(res.stdout).toContain("Meditations II.5");
+      expect(existsSync(join(simHome, ".local/state/omastoic"))).toBe(false);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

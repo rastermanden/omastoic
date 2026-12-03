@@ -12,8 +12,11 @@ if ! command -v bun >/dev/null 2>&1; then
   exit 1
 fi
 
-bun_bin="$(command -v bun)"
+bun_bin="$(bun -e 'console.log(process.execPath)')"
 omarchy_bin="$(command -v omarchy || true)"
+if [[ -n $omarchy_bin ]]; then
+  omarchy_bin="$(readlink -f "$omarchy_bin" 2>/dev/null || printf '%s' "$omarchy_bin")"
+fi
 
 # Isolate HOME, XDG dirs, runtime dir, D-Bus, display, and systemctl so tests
 # never touch the caller's real ~/.config or systemd --user units.

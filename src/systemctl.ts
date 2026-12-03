@@ -162,6 +162,20 @@ function pathPresent(path: string): boolean {
   }
 }
 
+function realUserSystemdRoots(passwdHome: string): string[] {
+  const roots = [
+    canonicalPath(join(passwdHome, ".config/systemd")),
+    canonicalPath(join(passwdHome, ".config/systemd/user")),
+  ];
+  const defaultRealState = join(passwdHome, ".local/state/omastoic");
+  const recorded = readRecordedConfigRoot(defaultRealState);
+  if (recorded) {
+    roots.push(canonicalPath(join(recorded, "systemd")));
+    roots.push(canonicalPath(join(recorded, "systemd/user")));
+  }
+  return roots.filter(Boolean);
+}
+
 export function systemdDirEscapesRealUser(
   envConfig: string | undefined,
   passwdHome: string | null,
@@ -169,16 +183,37 @@ export function systemdDirEscapesRealUser(
 ): boolean {
   const trimmed = envConfig?.trim();
   if (!trimmed || !passwdHome) return false;
-  const realConfig = join(passwdHome, ".config");
-  const sameHome = !envHome?.trim() || canonicalPath(envHome.trim()) === canonicalPath(passwdHome);
-  if (sameHome && canonicalPath(trimmed) === canonicalPath(realConfig)) return false;
-  const realSystemd = join(realConfig, "systemd");
+  const realHome = canonicalPath(passwdHome);
+  const homeCanon = envHome?.trim() ? canonicalPath(envHome.trim()) : "";
+  const sameHome = !homeCanon || homeCanon === realHome;
+  const configCanon = canonicalPath(trimmed);
+  const realConfig = canonicalPath(join(passwdHome, ".config"));
+  if (sameHome && configCanon === realConfig) return false;
+
+  const realSystemdRoots = realUserSystemdRoots(passwdHome);
   const probes = [
     join(trimmed, "systemd"),
     join(trimmed, "systemd/user"),
     ...SYSTEMD_UNIT_FILES.map((file) => join(trimmed, "systemd/user", file)),
   ];
-  return probes.some((probe) => pathPresent(probe) && isPathInside(probe, realSystemd));
+  for (const probe of probes) {
+    if (!pathPresent(probe)) continue;
+    const probeCanon = canonicalPath(probe);
+    if (!probeCanon) continue;
+    if (!sameHome) {
+      if (isPathInside(probeCanon, realHome) && (!homeCanon || !isPathInside(probeCanon, homeCanon))) {
+        return true;
+      }
+      if (realSystemdRoots.some((rootDir) => isPathInside(probeCanon, rootDir) && (!homeCanon || !isPathInside(probeCanon, homeCanon)))) {
+        return true;
+      }
+    } else {
+      if (!isPathInside(probeCanon, configCanon) && realSystemdRoots.some((rootDir) => isPathInside(probeCanon, rootDir))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function effectiveEnvPaths(env: Record<string, string | undefined>) {
@@ -304,18 +339,43 @@ export function installationBoundaryViolation(ctx: BoundaryContext): string | nu
   }
 
   const defaultRealConfig = canonicalPath(join(realHome, ".config"));
-  if (!recordedConfig && configCanon !== defaultRealConfig) {
-    const hasState = hasInstallationState(effectiveState);
-    const defaultHasRealInstall =
-      existsSync(join(defaultRealConfig, "systemd/user/omastoic.service")) ||
-      existsSync(join(defaultRealConfig, "omarchy/plugins/io.github.rastermanden.omastoic")) ||
-      existsSync(join(defaultRealConfig, "omarchy/plugins/omastoic"));
-    const configHasUnit = existsSync(join(configCanon, "systemd/user/omastoic.service"));
-    if (hasState && (defaultHasRealInstall || !configHasUnit)) {
-      return "refusing to modify existing real user installation from a different XDG_CONFIG_HOME";
+  const defaultRealState = canonicalPath(join(realHome, ".local/state/omastoic"));
+  const defaultRealData = canonicalPath(join(realHome, ".local/share"));
+  const stateCanon = canonicalPath(effectiveState);
+  const dataCanon = canonicalPath(effectiveData);
+  const nonDefaultPaths = configCanon !== defaultRealConfig || stateCanon !== defaultRealState || dataCanon !== defaultRealData;
+
+  if (nonDefaultPaths) {
+    const defaultRecordedConfig = readRecordedConfigRoot(defaultRealState);
+    if (defaultRecordedConfig && defaultRecordedConfig !== configCanon) {
+      return "refusing to modify real user installation owned by a different XDG_CONFIG_HOME";
     }
-    if (ctx.requireExistingOwner && !configHasUnit) {
-      return "refusing cleanup for an unrecorded non-default XDG_CONFIG_HOME under the real user HOME";
+    if (stateCanon !== defaultRealState && hasInstallationState(defaultRealState)) {
+      return "refusing to split XDG_STATE_HOME from an existing real user installation";
+    }
+    const defaultConfigOrStateEvidence =
+      hasInstallationState(defaultRealState) ||
+      SYSTEMD_UNIT_FILES.some((file) => pathPresent(join(defaultRealConfig, "systemd/user", file))) ||
+      pathPresent(join(defaultRealConfig, "omarchy/plugins/io.github.rastermanden.omastoic")) ||
+      pathPresent(join(defaultRealConfig, "omarchy/plugins/omastoic")) ||
+      pathPresent(join(defaultRealConfig, "omarchy/shell.json"));
+    if (defaultConfigOrStateEvidence && defaultRecordedConfig !== configCanon) {
+      return "refusing to modify real user installation from non-default XDG directories";
+    }
+    const homeLauncherOrPruneExists =
+      pathPresent(join(realHome, ".local/bin/omastoic")) ||
+      pathPresent(join(realHome, ".local/lib/omastoic/prune.sh"));
+    if (homeLauncherOrPruneExists && recordedConfig !== configCanon) {
+      return "refusing to overwrite real user launcher or prune script from an unrecorded XDG configuration";
+    }
+    if (!recordedConfig && configCanon !== defaultRealConfig) {
+      const configHasUnit = existsSync(join(configCanon, "systemd/user/omastoic.service"));
+      if (hasInstallationState(effectiveState) && !configHasUnit) {
+        return "refusing to modify existing real user installation from a different XDG_CONFIG_HOME";
+      }
+      if (ctx.requireExistingOwner && !configHasUnit) {
+        return "refusing cleanup for an unrecorded non-default XDG_CONFIG_HOME under the real user HOME";
+      }
     }
   }
 
@@ -381,7 +441,7 @@ export function assertSafeInstallationBoundary(opts: { requireSystemctlForRealUs
 function currentContext(): SystemctlContext {
   return {
     env: process.env,
-    systemctlPath: Bun.which("systemctl"),
+    systemctlPath: Bun.which("systemctl", { PATH: process.env.PATH ?? "" }),
     passwdHome: readPasswdHomedir(),
   };
 }
@@ -393,6 +453,7 @@ export function systemctlSkipped(): boolean {
 export async function runSystemctl(args: string[]): Promise<number> {
   if (systemctlSkipped()) return 0;
   return Bun.spawn(["systemctl", "--user", ...args], {
+    env: process.env,
     stdout: "inherit",
     stderr: "inherit",
   }).exited;
@@ -413,6 +474,7 @@ export function querySystemctl(args: string[]): SystemctlQueryResult {
     return { skipped: true, exitCode: 3, stdout: "" };
   }
   const proc = Bun.spawnSync(["systemctl", "--user", ...args], {
+    env: process.env,
     stdout: "pipe",
     stderr: "ignore",
   });

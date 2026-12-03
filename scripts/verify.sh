@@ -12,7 +12,10 @@ validator=""
 if [[ -n ${OMARCHY_TEST_ROOT:-} && -x ${OMARCHY_TEST_ROOT}/bin/omarchy ]]; then
   validator="${OMARCHY_TEST_ROOT}/bin/omarchy"
 elif command -v omarchy >/dev/null 2>&1; then
-  validator="omarchy"
+  validator="$(command -v omarchy)"
+fi
+if [[ -n $validator ]]; then
+  validator="$(readlink -f "$validator" 2>/dev/null || printf '%s' "$validator")"
 fi
 
 if [[ -n $validator ]]; then

@@ -1,40 +1,39 @@
+import { readFileSync } from "node:fs";
 import { createIsolatedEnv } from "../scripts/isolated-env.ts";
 
-// Isolate bare `bun test` invocations without double-wrapping when `tests/run`
-// or an outer harness already created an isolated environment.
+// Re-exec bare `bun test` invocations in a fresh process so the real C environ
+// (HOME, XDG_*, XDG_RUNTIME_DIR, refusing systemctl shim on PATH, and stripped
+// host D-Bus/display vars) is active before Bun resolves PATH or spawns children.
+// When `tests/run` or an outer harness already set OMASTOIC_TEST_ISOLATED=1,
+// this is a no-op and does not double-wrap.
 if (process.env.OMASTOIC_TEST_ISOLATED !== "1") {
+  let cmdArgs: string[];
+  try {
+    const raw = readFileSync("/proc/self/cmdline", "utf8").split("\0");
+    if (raw[raw.length - 1] === "") raw.pop();
+    cmdArgs = raw.slice(1);
+  } catch (error) {
+    throw new Error(
+      `omastoic test isolation: cannot read /proc/self/cmdline to re-exec isolated bun test: ${(error as Error).message}`,
+    );
+  }
+  if (!cmdArgs.includes("test")) {
+    throw new Error(
+      `omastoic test isolation: refusing unisolated test run (unexpected cmdline: ${JSON.stringify(cmdArgs)})`,
+    );
+  }
   const isolated = createIsolatedEnv({ prefix: "omastoic-buntest-" });
-  for (const key of [
-    "DBUS_SESSION_BUS_ADDRESS",
-    "DBUS_STARTER_ADDRESS",
-    "DBUS_STARTER_BUS_TYPE",
-    "SYSTEMD_EXEC_PID",
-    "NOTIFY_SOCKET",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-  ]) {
-    delete process.env[key];
+  let exitCode = 1;
+  try {
+    const child = Bun.spawnSync([process.execPath, ...cmdArgs], {
+      env: isolated.env,
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    exitCode = child.exitCode ?? 1;
+  } finally {
+    isolated.cleanup();
   }
-  for (const key of [
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_STATE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-    "SYSTEMD_UNIT_PATH",
-    "OMASTOIC_SYSTEMCTL_GUARD_DIR",
-    "OMASTOIC_TEST_ISOLATED",
-    "PATH",
-  ]) {
-    const value = isolated.env[key];
-    if (value !== undefined) process.env[key] = value;
-  }
-  process.on("exit", () => {
-    try {
-      isolated.cleanup();
-    } catch {
-      // Ignore best-effort temp cleanup failures on exit.
-    }
-  });
+  process.exit(exitCode);
 }

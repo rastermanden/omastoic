@@ -2310,8 +2310,17 @@ async function configure(rest: string[]): Promise<number> {
     pendingRemoveAuthorSlug = checkedSlug.slug;
   }
 
-  assertSafeInstallationBoundary();
-  return locked(STATE, async () => {
+  const mayMutate =
+    interactive ||
+    authorsFlag != null ||
+    intervalFlag != null ||
+    quoteFlags.length > 0 ||
+    addFlags.length > 0 ||
+    preparedAuthor != null ||
+    preparedReplace != null ||
+    pendingRemoveAuthorSlug != null;
+
+  const runConfigure = async (): Promise<number> => {
     let roster = await authors();
     let slugs = [...roster.keys()];
     const bundled = await bundledBook();
@@ -2323,15 +2332,6 @@ async function configure(rest: string[]): Promise<number> {
       console.error(`omastoic: ${(error as Error).message}`);
       return 1;
     }
-    const mayMutate =
-      interactive ||
-      authorsFlag != null ||
-      intervalFlag != null ||
-      quoteFlags.length > 0 ||
-      addFlags.length > 0 ||
-      preparedAuthor != null ||
-      preparedReplace != null ||
-      pendingRemoveAuthorSlug != null;
     const beforeRotation = mayMutate ? await daemonRotationDigest(bundled) : null;
 
     let next: Settings = { ...current };
@@ -2573,7 +2573,12 @@ async function configure(rest: string[]): Promise<number> {
       console.log(formatQuoteList(bundled, custom, saved));
     }
     return 0;
-  });
+  };
+  if (mayMutate) {
+    assertSafeInstallationBoundary();
+    return locked(STATE, runConfigure);
+  }
+  return runConfigure();
 }
 
 // --- panel ---------------------------------------------------------------------

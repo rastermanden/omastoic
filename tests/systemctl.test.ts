@@ -483,10 +483,9 @@ test("shouldSkipSystemctl unit rules cover real binaries, stubs, test envs, isol
   }
 });
 
-test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl in CLI or prune.sh", async () => {
+test("OMASTOIC_NO_SYSTEMCTL skips stubbed systemctl in CLI and prune.sh", async () => {
   const s = sandbox();
   try {
-    // 1. OMASTOIC_NO_SYSTEMCTL=1 skips even the stubbed systemctl in both CLI and prune.sh.
     expect((await s.cli(["setup", "--on-first", "--quiet"], { OMASTOIC_NO_SYSTEMCTL: "1" })).code).toBe(0);
     expect((await s.cli(["config", "--interval", "90"], { OMASTOIC_NO_SYSTEMCTL: "1" })).code).toBe(0);
     s.put(join(s.config, "omarchy/shell.json"), '{"plugins":[]}');
@@ -495,94 +494,91 @@ test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl i
   } finally {
     s.cleanup();
   }
+}, 20000);
 
-  // 2. Prove with real /usr/bin/systemctl inside a hermetic bwrap namespace
-  // (where /run/user/<uid> is an empty tmpfs so the host systemd manager is unreachable).
-  const uid = process.getuid?.();
-  const hasBwrap =
-    uid != null &&
-    Boolean(Bun.which("bwrap")) &&
-    Bun.spawnSync(
-      ["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", `/run/user/${uid}`, "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "/bin/true"],
-      { stdout: "ignore", stderr: "ignore" },
-    ).exitCode === 0;
+const hostUid = process.getuid?.();
+const hasBwrapForSystemctl =
+  hostUid != null &&
+  Boolean(Bun.which("bwrap")) &&
+  Bun.spawnSync(
+    ["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", `/run/user/${hostUid}`, "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "/bin/true"],
+    { stdout: "ignore", stderr: "ignore" },
+  ).exitCode === 0;
+const hasRealSystemctl = existsSync("/usr/bin/systemctl") || existsSync("/bin/systemctl");
 
-  if (hasBwrap && (existsSync("/usr/bin/systemctl") || existsSync("/bin/systemctl"))) {
-    const isolated = sandbox();
-    const branding = join(isolated.config, "omarchy/branding/screensaver.txt");
-    isolated.put(branding, "host art\n");
-    rmSync(join(isolated.bin, "systemctl"), { force: true });
-    const isoMount = "/tmp/omastoic-isolated-home";
-    const srcMount = "/tmp/omastoic-src";
-    const bunMount = "/tmp/omastoic-bun";
-    const bwrapExec = (cmd: string[]) => {
-      const envEntries: Record<string, string> = {
-        HOME: isoMount,
-        XDG_CONFIG_HOME: `${isoMount}/.config`,
-        XDG_STATE_HOME: `${isoMount}/.state`,
-        XDG_DATA_HOME: `${isoMount}/.data`,
-        XDG_CACHE_HOME: `${isoMount}/.cache`,
-        XDG_RUNTIME_DIR: `${isoMount}/runtime`,
-        SYSTEMD_UNIT_PATH: `${isoMount}/.config/systemd/user`,
-        HYPRLAND_INSTANCE_SIGNATURE: "test",
-        OMARCHY_PATH: `${isoMount}/host`,
-        PATH: `${isoMount}/bin:/usr/bin:/bin`,
-        NODE_ENV: "",
-        BUN_ENV: "",
-        OMASTOIC_NO_SYSTEMCTL: "",
-        DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/omastoic-test-bus",
-      };
-      const args = [
-        "--ro-bind", "/", "/",
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--tmpfs", "/dev/shm",
-        "--tmpfs", `/run/user/${uid}`,
-        "--bind", isolated.home, isoMount,
-        "--ro-bind", root, srcMount,
-        "--ro-bind", realpathSync(process.execPath), bunMount,
-        "--clearenv",
-      ];
-      for (const [k, v] of Object.entries(envEntries)) args.push("--setenv", k, v);
-      args.push(...cmd);
-      const proc = Bun.spawnSync(["bwrap", ...args], { stdout: "pipe", stderr: "pipe" });
-      return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+test.skipIf(!hasBwrapForSystemctl || !hasRealSystemctl)("isolated HOME never invokes real host systemctl in CLI or prune.sh (bwrap)", () => {
+  const isolated = sandbox();
+  const branding = join(isolated.config, "omarchy/branding/screensaver.txt");
+  isolated.put(branding, "host art\n");
+  rmSync(join(isolated.bin, "systemctl"), { force: true });
+  const isoMount = "/tmp/omastoic-isolated-home";
+  const srcMount = "/tmp/omastoic-src";
+  const bunMount = "/tmp/omastoic-bun";
+  const bwrapExec = (cmd: string[]) => {
+    const envEntries: Record<string, string> = {
+      HOME: isoMount,
+      XDG_CONFIG_HOME: `${isoMount}/.config`,
+      XDG_STATE_HOME: `${isoMount}/.state`,
+      XDG_DATA_HOME: `${isoMount}/.data`,
+      XDG_CACHE_HOME: `${isoMount}/.cache`,
+      XDG_RUNTIME_DIR: `${isoMount}/runtime`,
+      SYSTEMD_UNIT_PATH: `${isoMount}/.config/systemd/user`,
+      HYPRLAND_INSTANCE_SIGNATURE: "test",
+      OMARCHY_PATH: `${isoMount}/host`,
+      PATH: `${isoMount}/bin:/usr/bin:/bin`,
+      NODE_ENV: "",
+      BUN_ENV: "",
+      OMASTOIC_NO_SYSTEMCTL: "",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/omastoic-test-bus",
     };
-    try {
-      const setupResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "setup", "--on-first", "--quiet"]);
-      expect(setupResult.code, setupResult.stderr).toBe(0);
-      expect(setupResult.stderr).toBe("");
+    const args = [
+      "--ro-bind", "/", "/",
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--tmpfs", "/tmp",
+      "--tmpfs", "/dev/shm",
+      "--tmpfs", `/run/user/${hostUid}`,
+      "--bind", isolated.home, isoMount,
+      "--ro-bind", root, srcMount,
+      "--ro-bind", realpathSync(process.execPath), bunMount,
+      "--clearenv",
+    ];
+    for (const [k, v] of Object.entries(envEntries)) args.push("--setenv", k, v);
+    args.push(...cmd);
+    const proc = Bun.spawnSync(["bwrap", ...args], { stdout: "pipe", stderr: "pipe" });
+    return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+  };
+  try {
+    const setupResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "setup", "--on-first", "--quiet"]);
+    expect(setupResult.code, setupResult.stderr).toBe(0);
+    expect(setupResult.stderr).toBe("");
 
-      const statusResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "status"]);
-      expect(statusResult.code, statusResult.stderr).toBe(0);
-      expect(statusResult.stderr).toBe("");
+    const statusResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "status"]);
+    expect(statusResult.code, statusResult.stderr).toBe(0);
+    expect(statusResult.stderr).toBe("");
 
-      const configResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "config", "--interval", "90"]);
-      expect(configResult.code, configResult.stderr).toBe(0);
-      expect(configResult.stderr).toBe("");
+    const configResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "config", "--interval", "90"]);
+    expect(configResult.code, configResult.stderr).toBe(0);
+    expect(configResult.stderr).toBe("");
 
-      const panelResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "panel", "apply", JSON.stringify({ authors: ["marcus"] })]);
-      expect(panelResult.code, panelResult.stderr).toBe(0);
-      expect(panelResult.stderr).toBe("");
+    const panelResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "panel", "apply", JSON.stringify({ authors: ["marcus"] })]);
+    expect(panelResult.code, panelResult.stderr).toBe(0);
+    expect(panelResult.stderr).toBe("");
 
-      // Disable via prune.sh with real systemctl on PATH inside bwrap and isolated HOME.
-      isolated.put(join(isolated.config, "omarchy/shell.json"), '{"plugins":[]}');
-      const pruneDisable = bwrapExec(["bash", `${srcMount}/scripts/prune.sh`]);
-      expect(pruneDisable.code, pruneDisable.stderr).toBe(0);
-      expect(pruneDisable.stderr).toBe("");
-      expect(readFileSync(branding, "utf8")).toBe("host art\n");
+    // Disable via prune.sh with real systemctl on PATH inside bwrap and isolated HOME.
+    isolated.put(join(isolated.config, "omarchy/shell.json"), '{"plugins":[]}');
+    const pruneDisable = bwrapExec(["bash", `${srcMount}/scripts/prune.sh`]);
+    expect(pruneDisable.code, pruneDisable.stderr).toBe(0);
+    expect(pruneDisable.stderr).toBe("");
+    expect(readFileSync(branding, "utf8")).toBe("host art\n");
 
-      // Full removal via prune.sh (exercises disable omastoic-prune.path and daemon-reload).
-      rmSync(isolated.plugin, { recursive: true });
-      const pruneRemove = bwrapExec(["bash", `${srcMount}/scripts/prune.sh`]);
-      expect(pruneRemove.code, pruneRemove.stderr).toBe(0);
-      expect(pruneRemove.stderr).toBe("");
-    } finally {
-      isolated.cleanup();
-    }
-  } else {
-    console.log("skipping bwrap real-systemctl test: bwrap or /usr/bin/systemctl unavailable");
+    // Full removal via prune.sh (exercises disable omastoic-prune.path and daemon-reload).
+    rmSync(isolated.plugin, { recursive: true });
+    const pruneRemove = bwrapExec(["bash", `${srcMount}/scripts/prune.sh`]);
+    expect(pruneRemove.code, pruneRemove.stderr).toBe(0);
+    expect(pruneRemove.stderr).toBe("");
+  } finally {
+    isolated.cleanup();
   }
 }, 20000);
 
@@ -754,13 +750,27 @@ XDG_CONFIG_HOME="${s.home}/.config"
 DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/dbus-session-test-$$"
 assert_false should_skip_systemctl
 
-# Non-temp custom XDG_CONFIG_HOME without symlinked systemd stays allowed.
+# Non-default XDG_CONFIG_HOME alongside an existing default install skips real systemctl.
 DBUS_SESSION_BUS_ADDRESS="unix:path=$FAKE_RT/bus"
 mkdir -p "${s.home}/custom-xdg/systemd/user"
 XDG_CONFIG_HOME="${s.home}/custom-xdg"
+assert_true should_skip_systemctl
+
+# Non-temp custom XDG_CONFIG_HOME on a clean user home without competing default install stays allowed.
+FRESH_HOME="${s.home}/fresh-custom-user"
+mkdir -p "$FRESH_HOME/custom-xdg/systemd/user"
+TEST_PW_HOME="$FRESH_HOME"
+HOME="$FRESH_HOME"
+XDG_CONFIG_HOME="$FRESH_HOME/custom-xdg"
+XDG_STATE_HOME="$FRESH_HOME/.local/state"
+XDG_DATA_HOME="$FRESH_HOME/.local/share"
 assert_false should_skip_systemctl
 
+TEST_PW_HOME="${s.home}"
+HOME="${s.home}"
 XDG_CONFIG_HOME="${s.home}/.config"
+XDG_STATE_HOME="${s.home}/.local/state"
+XDG_DATA_HOME="${s.home}/.local/share"
 OMASTOIC_NO_SYSTEMCTL=" true "
 assert_true should_skip_systemctl
 `;
