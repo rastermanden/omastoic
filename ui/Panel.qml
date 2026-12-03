@@ -372,8 +372,30 @@ Item {
     return missing
   }
 
+  function announceAuthorFormError(msg) {
+    announcedAuthorError = ""
+    announcedAuthorError = msg
+    errorScope = "author"
+    error = msg
+  }
+
+  function announceQuoteFormError(msg) {
+    announcedQuoteError = ""
+    announcedQuoteError = msg
+    errorScope = "quote"
+    error = msg
+  }
+
   function syncAuthorValidationError() {
-    if (!authorValidationError || errorScope !== "author") return
+    if (errorScope !== "author") return
+    if (!authorValidationError) {
+      if (error !== "" && !authorReady) {
+        error = ""
+        errorScope = ""
+        announcedAuthorError = ""
+      }
+      return
+    }
     let next = currentMissingAuthorFields()
     missingAuthorFields = next
     if (next.length === 0) {
@@ -387,7 +409,15 @@ Item {
   }
 
   function syncQuoteValidationError() {
-    if (!quoteValidationError || errorScope !== "quote") return
+    if (errorScope !== "quote") return
+    if (!quoteValidationError) {
+      if (error !== "" && !quoteReady) {
+        error = ""
+        errorScope = ""
+        announcedQuoteError = ""
+      }
+      return
+    }
     let next = currentMissingQuoteFields()
     missingQuoteFields = next
     if (next.length === 0) {
@@ -934,9 +964,9 @@ Item {
         errorScope = ""
       }
       let nextError = failed ? plainError(run.stderr, fallback) : "Could not read the settings."
-      if (errorScope === "author") announcedAuthorError = nextError
-      else if (errorScope === "quote") announcedQuoteError = nextError
-      error = nextError
+      if (errorScope === "author") announceAuthorFormError(nextError)
+      else if (errorScope === "quote") announceQuoteFormError(nextError)
+      else error = nextError
       let slugCollision = errorScope === "author" && editingAuthorSlug === "" && /\b(?:slug|bundled author|already exists|reserved)\b/i.test(error)
       if (slugCollision) {
         authorAdvancedOpen = true
@@ -1253,10 +1283,7 @@ Item {
       notice = ""
       missingQuoteFields = missingKeys
       quoteValidationError = true
-      let nextError = quoteMissingMessage(missingKeys)
-      announcedQuoteError = nextError
-      errorScope = "quote"
-      error = nextError
+      announceQuoteFormError(quoteMissingMessage(missingKeys))
       root.revealAfterLayout(quoteForm, quoteErrorText, quoteSubmitRow, firstMissingField)
       return
     }
@@ -1264,9 +1291,7 @@ Item {
       notice = ""
       missingQuoteFields = []
       quoteValidationError = false
-      announcedQuoteError = "Pick an author."
-      errorScope = "quote"
-      error = "Pick an author."
+      announceQuoteFormError("Pick an author.")
       root.revealAfterLayout(quoteForm, quoteErrorText, quoteSubmitRow)
       return
     }
@@ -1287,6 +1312,7 @@ Item {
     authorListHint = ""
     missingAuthorFields = []
     authorValidationError = false
+    announcedAuthorError = ""
     if (authorOpen && editingAuthorSlug === "") {
       closeAuthorForm()
       return
@@ -1295,6 +1321,7 @@ Item {
     quoteOpen = false
     missingQuoteFields = []
     quoteValidationError = false
+    announcedQuoteError = ""
     editingAuthorSlug = ""
     editingAuthorOrigName = ""
     editingAuthorOrigDates = ""
@@ -1322,6 +1349,7 @@ Item {
     authorListHint = ""
     missingAuthorFields = []
     authorValidationError = false
+    announcedAuthorError = ""
     if (authorOpen && editingAuthorSlug === author.slug) {
       closeAuthorForm()
       return
@@ -1330,6 +1358,7 @@ Item {
     quoteOpen = false
     missingQuoteFields = []
     quoteValidationError = false
+    announcedQuoteError = ""
     editingAuthorSlug = author.slug
     editingAuthorOrigName = author.name
     editingAuthorOrigDates = author.dates
@@ -1391,10 +1420,7 @@ Item {
         notice = ""
         missingAuthorFields = editMissingKeys
         authorValidationError = true
-        let nextEditError = authorMissingMessage(editMissingKeys, true)
-        announcedAuthorError = nextEditError
-        errorScope = "author"
-        error = nextEditError
+        announceAuthorFormError(authorMissingMessage(editMissingKeys, true))
         root.revealAfterLayout(authorForm, firstEditMissing, null, firstEditMissing)
         return
       }
@@ -1421,9 +1447,7 @@ Item {
         notice = ""
         missingAuthorFields = []
         authorValidationError = false
-        announcedAuthorError = noAuthorChangesError
-        errorScope = "author"
-        error = noAuthorChangesError
+        announceAuthorFormError(noAuthorChangesError)
         return
       }
       missingAuthorFields = []
@@ -1460,10 +1484,7 @@ Item {
       notice = ""
       missingAuthorFields = missingKeys
       authorValidationError = true
-      let nextAddError = authorMissingMessage(missingKeys, false)
-      announcedAuthorError = nextAddError
-      errorScope = "author"
-      error = nextAddError
+      announceAuthorFormError(authorMissingMessage(missingKeys, false))
       if (firstMissingField === authorSlugField) {
         root.revealAfterLayout(authorForm, advancedFields, authorSlugField, authorSlugField)
       } else {
@@ -1618,6 +1639,7 @@ Item {
       z: 4
       enabled: !host.available
       hoverEnabled: true
+      acceptedButtons: Qt.AllButtons
       onClicked: if (!host.keepsRemoveConfirm) root.confirmRemoveAuthor = ""
     }
   }
@@ -2314,7 +2336,7 @@ Item {
                 font.pixelSize: Style.font.bodySmall
                 Accessible.role: Accessible.AlertMessage
                 Accessible.name: text
-                readonly property string announcedText: root.opened && visible ? root.announcedQuoteError : ""
+                readonly property string announcedText: root.opened && visible ? text : ""
                 onAnnouncedTextChanged: if (announcedText !== "") Accessible.announce(announcedText, Accessible.Assertive)
               }
             }
@@ -2783,6 +2805,7 @@ Item {
                   onTextChanged: {
                     root.newAuthorDates = text
                     root.clearNoChangeAuthorError()
+                    root.syncAuthorValidationError()
                   }
                   Keys.onReturnPressed: root.submitAuthor()
                   Keys.onEnterPressed: root.submitAuthor()

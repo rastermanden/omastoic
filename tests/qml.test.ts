@@ -2217,7 +2217,7 @@ Item {
       compare(quotePlaceholder.font.italic, true)
       compare(String(quotePlaceholder.color), String(panel.hint))
 
-      // Add author starts disabled with a visible hint and accessible reason, and stays Tab-focusable.
+      // Add author starts disabled with a visible hint and accessible reason, blocks left/right clicks, and stays Tab-focusable.
       compare(submitBtn.available, false)
       compare(authorHint.visible, true)
       compare(authorHint.text, "Fill in Name, Portrait image, Citation, and Quote.")
@@ -2226,6 +2226,10 @@ Item {
       wait(10)
       compare(findProcessFor("apply"), null)
       compare(panel.error, "")
+      compare(submitBtn.buttonFocused, false)
+      mouseClick(submitBtn, submitBtn.width / 2, submitBtn.height / 2, Qt.RightButton)
+      wait(10)
+      compare(submitBtn.buttonFocused, false)
       submitBtn.takeFocus()
       wait(10)
       compare(submitBtn.buttonFocused, true)
@@ -2296,6 +2300,34 @@ Item {
       compare(authorHint.visible, false)
       compare(submitBtn.available, true)
       compare(innerButton(submitBtn).Accessible.description, "")
+
+      // Stale scoped CLI error clears when editing makes the form incomplete, revealing the disabled-submit hint.
+      panel.addingAuthor = true
+      panel.saving = true
+      panel.settleRun({
+        exited: true,
+        exitCode: 1,
+        stdout: "",
+        stderr: "omastoic: author slug marcus is a bundled author",
+        streamsLeft: 0,
+      }, "Could not save that.")
+      wait(20)
+      compare(panel.errorScope, "author")
+      compare(panel.error, "Author slug marcus is a bundled author")
+      compare(panel.authorAdvancedOpen, true)
+      var addSlugField = findOne(panel, function(item) { return item.objectName === "authorSlugField" && item.visible })
+      verify(addSlugField !== null)
+      addSlugField.text = "marcus-2"
+      citationField.text = ""
+      wait(10)
+      compare(submitBtn.available, false)
+      compare(panel.error, "")
+      compare(panel.errorScope, "")
+      compare(authorHint.visible, true)
+      compare(authorHint.text, "Fill in Citation.")
+      citationField.text = "Treatise II.3.3"
+      wait(10)
+      compare(submitBtn.available, true)
 
       // Clearing a required field disables Add author again and updates the hint.
       nameField.text = ""
@@ -2427,6 +2459,28 @@ Item {
       compare(qHint.visible, false)
       compare(qSubmit.available, true)
       compare(innerButton(qSubmit).Accessible.description, "")
+
+      // A stale scoped quote CLI error clears when editing makes the quote form incomplete, showing the hint.
+      panel.addingQuote = true
+      panel.saving = true
+      panel.settleRun({
+        exited: true,
+        exitCode: 1,
+        stdout: "",
+        stderr: "omastoic: duplicate quote",
+        streamsLeft: 0,
+      }, "Could not save that.")
+      wait(10)
+      compare(panel.errorScope, "quote")
+      compare(panel.error, "Duplicate quote")
+      qText.text = ""
+      wait(10)
+      compare(qSubmit.available, false)
+      compare(panel.error, "")
+      compare(panel.errorScope, "")
+      compare(qHint.visible, true)
+      compare(qHint.text, "Fill in Quote.")
+
       var cancelQuoteBtn = findOne(panel, function(item) { return item.label === "Cancel" && item.visible })
       mouseClick(cancelQuoteBtn)
       wait(20)
@@ -3437,7 +3491,7 @@ Item {
       hieroclesRow.Accessible.pressAction()
       compare(hieroclesRow.Accessible.checked, false)
 
-      // Toggling off the sole selected author keeps Accessible.checked true and exposes the alert hint.
+      // Toggling off the sole selected author keeps Accessible.checked true and exposes/announces the alert hint.
       panel.selectedAuthors = ["marcus"]
       marcusRow.Accessible.toggleAction()
       wait(10)
@@ -3445,8 +3499,25 @@ Item {
       compare(panel.authorListHint, "Pick at least one author.")
       var hintItem = findOne(panel, function(item) { return item.objectName === "authorHintText" })
       verify(hintItem !== null)
+      compare(hintItem.visible, true)
+      compare(hintItem.text, "Pick at least one author.")
+      compare(hintItem.announcedText, "Pick at least one author.")
       compare(hintItem.Accessible.role, Accessible.AlertMessage)
       compare(hintItem.Accessible.name, "Pick at least one author.")
+
+      // Even with the quote form open and a quote Fill in… error, authorHintText announces its own text.
+      panel.toggleQuoteForm()
+      wait(20)
+      panel.addQuote()
+      wait(10)
+      compare(panel.error, "Fill in Citation and Quote.")
+      marcusRow.Accessible.toggleAction()
+      wait(10)
+      compare(hintItem.visible, true)
+      compare(hintItem.text, "Pick at least one author.")
+      compare(hintItem.announcedText, "Pick at least one author.")
+      panel.closeQuoteForm()
+      wait(20)
     }
 
     function test_accessible_press_action_triggers_every_button_and_disclosure() {
@@ -4074,7 +4145,7 @@ Item {
       quoteErrItem.announcedTextChanged.connect(onQuote)
       previewErrItem.announcedTextChanged.connect(onPreview)
       try {
-        // Author validation error -> 1 author announcement, 0 status announcements.
+        // Author validation error -> 1 author announcement, 0 status announcements; repeat Return re-announces.
         mouseClick(addAuthorBtn)
         wait(20)
         var addNameField = findOne(panel, function(item) { return item.objectName === "authorNameField" && item.visible })
@@ -4085,12 +4156,17 @@ Item {
         wait(10)
         compare(statusLog.length, 0)
         compare(authorLog.length, 1)
+        keyClick(Qt.Key_Return)
+        wait(10)
+        compare(statusLog.length, 0)
+        compare(authorLog.length, 2)
+        compare(authorLog[1], "Fill in Name, Portrait image, Citation, and Quote.")
 
         // Live Fill in… rewrite on typing updates panel.error without firing another assertive announcement.
         addNameField.text = "David Hume"
         wait(10)
         compare(panel.error, "Fill in Portrait image, Citation, and Quote.")
-        compare(authorLog.length, 1)
+        compare(authorLog.length, 2)
 
         // Portrait preview error while open -> 1 preview announcement.
         var imgField = findOne(panel, function(item) { return item.objectName === "authorImageField" && item.visible })
@@ -4125,7 +4201,7 @@ Item {
         panel.closeAuthorForm()
         wait(20)
 
-        // Quote validation error -> 1 quote announcement, 0 status announcements.
+        // Quote validation error -> 1 quote announcement, 0 status announcements; repeat Return re-announces.
         statusLog = []
         quoteLog = []
         mouseClick(addQuoteBtn)
@@ -4138,6 +4214,11 @@ Item {
         wait(10)
         compare(statusLog.length, 0)
         compare(quoteLog.length, 1)
+        keyClick(Qt.Key_Return)
+        wait(10)
+        compare(statusLog.length, 0)
+        compare(quoteLog.length, 2)
+        compare(quoteLog[1], quoteLog[0])
         panel.closeQuoteForm()
         wait(20)
 
