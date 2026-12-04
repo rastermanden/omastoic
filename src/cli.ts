@@ -39,7 +39,7 @@ import { ChunkSource, pickAuthors } from "./author-picker.ts";
 import { pickQuotes, type QuoteRow } from "./quote-picker.ts";
 import { askConfirm, askLine, askText } from "./line-prompt.ts";
 import { LEGACY_PLUGIN_ID, PLUGIN_ID } from "./plugin-id.ts";
-import { renderCanvasPng, themeForeground } from "./png.ts";
+import { defaultPreviewPath, renderCanvasPng, themeForeground } from "./png.ts";
 import { parsePanelSizeCommand, readPanelSize, writePanelSize } from "./panel-size.ts";
 import {
   checkedSystemctl,
@@ -396,7 +396,7 @@ const brandingSlot = createBrandingSlot({
   beforeReplace: () => {
     const hook = process.env.OMASTOIC_BEFORE_BRANDING_REPLACE;
     if (!hook) return;
-    const ran = Bun.spawnSync(["bash", "-c", hook], { env: process.env });
+    const ran = Bun.spawnSync([hook], { env: process.env });
     if (ran.exitCode !== 0) throw new Error("could not finish the screensaver restore");
   },
 });
@@ -1945,6 +1945,18 @@ async function validateQuoteFlagsForReplace(
   return checked.ok ? { ok: true } : { ok: false, error: checked.error };
 }
 
+/** Re-read authors, custom quotes and the combined catalog after an author edit. */
+async function reloadRoster(bundled: BundledQuote[]): Promise<{
+  roster: Map<string, Author>;
+  slugs: string[];
+  custom: Awaited<ReturnType<typeof indexedCustom>>;
+  catalog: QuoteChoice[];
+}> {
+  const roster = await authors();
+  const custom = await indexedCustom();
+  return { roster, slugs: [...roster.keys()], custom, catalog: [...choicesOf(bundled), ...choicesOf(custom.quotes)] };
+}
+
 async function configure(rest: string[]): Promise<number> {
   const parsedFlags = parseConfigFlags(rest);
   const singleFlag = (name: string): { present: boolean; value?: string } => {
@@ -2406,10 +2418,7 @@ async function configure(rest: string[]): Promise<number> {
           return 1;
         }
         authorChanged = true;
-        roster = await authors();
-        slugs = [...roster.keys()];
-        customBook = await indexedCustom();
-        catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+        ({ roster, slugs, custom: customBook, catalog } = await reloadRoster(bundled));
       }
 
       if (preparedReplace) {
@@ -2440,10 +2449,7 @@ async function configure(rest: string[]): Promise<number> {
         next = replaced.nextSettings;
         if (replaced.settingsRemapped) selectionTouched = true;
         replaceRollback = replaced.rollback;
-        roster = await authors();
-        slugs = [...roster.keys()];
-        customBook = await indexedCustom();
-        catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+        ({ roster, slugs, custom: customBook, catalog } = await reloadRoster(bundled));
       }
 
       if (pendingRemoveAuthorSlug) {
@@ -2483,10 +2489,7 @@ async function configure(rest: string[]): Promise<number> {
         }
         authorChanged = true;
         next = removed.nextSettings;
-        roster = await authors();
-        slugs = [...roster.keys()];
-        customBook = await indexedCustom();
-        catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+        ({ roster, slugs, custom: customBook, catalog } = await reloadRoster(bundled));
       }
 
       if (!pendingRemoveAuthorSlug && authorsFlag != null) {
@@ -2995,10 +2998,7 @@ async function panelApply(raw: string): Promise<number> {
         return 1;
       }
       authorMutated = true;
-      roster = await authors();
-      slugs = [...roster.keys()];
-      custom = await indexedCustom();
-      catalog = [...choicesOf(bundled), ...choicesOf(custom.quotes)];
+      ({ roster, slugs, custom: custom, catalog } = await reloadRoster(bundled));
     }
 
     if (preparedReplace) {
@@ -3011,10 +3011,7 @@ async function panelApply(raw: string): Promise<number> {
       next = replaced.nextSettings;
       if (replaced.settingsRemapped) selectionTouched = true;
       replaceRollback = replaced.rollback;
-      roster = await authors();
-      slugs = [...roster.keys()];
-      custom = await indexedCustom();
-      catalog = [...choicesOf(bundled), ...choicesOf(custom.quotes)];
+      ({ roster, slugs, custom: custom, catalog } = await reloadRoster(bundled));
     }
 
     let panelNotice = "";
@@ -3041,10 +3038,7 @@ async function panelApply(raw: string): Promise<number> {
       if (removed.fallbackAuthor) {
         panelNotice = `Removed ${removed.author.name}. Rotation is now ${removed.fallbackAuthor.name}.`;
       }
-      roster = await authors();
-      slugs = [...roster.keys()];
-      custom = await indexedCustom();
-      catalog = [...choicesOf(bundled), ...choicesOf(custom.quotes)];
+      ({ roster, slugs, custom: custom, catalog } = await reloadRoster(bundled));
     }
 
     let added: Quote | null = null;
@@ -3582,7 +3576,7 @@ async function main(): Promise<number> {
       return 1;
     case "render-png": {
       // Used by scripts/preview.sh.
-      const [input, out = "/tmp/omastoic-preview.png"] = rest;
+      const [input, out = defaultPreviewPath()] = rest;
       if (!input) {
         console.error("usage: omastoic render-png <canvas.txt> [out.png]");
         return 1;

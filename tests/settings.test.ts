@@ -238,3 +238,9 @@ test("authorsAfterRemoval keeps remaining picks and falls back explicitly when t
   // If every remaining author has all quotes disabled, still fall back to the first roster author.
   expect(fallbackAuthorAfterRemoval(roster, catalog, { marcus: [], seneca: [] })).toBe("marcus");
 });
+
+test("a hand-deleted custom author does not drop the rest of the author selection (OMAS-2 finding 7)", () => {
+  expect(normalizeSettings({ authors: ["marcus", "gone"] }, roster)).toEqual({ authors: ["marcus"] });
+  expect(normalizeSettings({ authors: ["gone"] }, roster)).toEqual({});
+  expect(normalizeSettings({ authors: [] }, roster)).toEqual({ authors: [] });
+});

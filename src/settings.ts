@@ -69,8 +69,10 @@ export function normalizeSettings(
   const value = raw as Record<string, unknown>;
   const result: Settings = {};
   if (typeof value.interval === "number" && parseInterval(String(value.interval)) != null) result.interval = value.interval;
-  if (Array.isArray(value.authors) && value.authors.every((a) => typeof a === "string" && roster.includes(a))) {
-    result.authors = [...new Set(value.authors)];
+  if (Array.isArray(value.authors) && value.authors.every((a) => typeof a === "string")) {
+    // A removed custom author must not take the rest of the selection with it.
+    const known = [...new Set(value.authors as string[])].filter((a) => roster.includes(a));
+    if (known.length || value.authors.length === 0) result.authors = known;
   }
   if (Object.hasOwn(value, "quotes")) {
     const quotes = quoteAllowList(value.quotes, roster, catalog, dropUnknownCustom);

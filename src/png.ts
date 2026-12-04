@@ -5,7 +5,7 @@
 // *terminal's* cell aspect ratio, not a text renderer's default.
 
 import { $ } from "bun";
-import { unlinkSync } from "node:fs";
+import { mkdtempSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -111,7 +111,7 @@ export async function renderCanvasPng(
 }
 
 if (import.meta.main) {
-  const [input, out = "/tmp/omastoic-preview.png"] = Bun.argv.slice(2);
+  const [input, out = defaultPreviewPath()] = Bun.argv.slice(2);
   if (!input) {
     console.error("usage: bun src/png.ts <canvas.txt> [out.png]");
     process.exit(1);
@@ -120,4 +120,9 @@ if (import.meta.main) {
     foreground: await themeForeground(),
   });
   console.log(out);
+}
+
+/** A fresh private directory, so a shared fixed /tmp name cannot be pre-planted. */
+export function defaultPreviewPath(): string {
+  return join(mkdtempSync(join(tmpdir(), "omastoic-preview-")), "preview.png");
 }
