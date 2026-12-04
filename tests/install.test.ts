@@ -11,7 +11,7 @@ import { PLUGIN_ID } from "../src/plugin-id.ts";
 type Sandbox = ReturnType<typeof sandbox>;
 
 const script = join(root, "install.sh");
-const unavailable = ["rsync", "jq", "python3"].filter((name) => !Bun.which(name));
+const unavailable = ["rsync", "jq", "python3", "flock"].filter((name) => !Bun.which(name));
 
 function pluginHome(s: Sandbox) {
   return dirname(s.plugin);
@@ -20,7 +20,9 @@ function pluginHome(s: Sandbox) {
 function leftovers(s: Sandbox) {
   const home = pluginHome(s);
   if (!existsSync(home)) return [];
-  return readdirSync(home).filter((name) => name.startsWith(".omastoic-")).sort();
+  // .omastoic-install.lock is the persistent hidden flock file; never unlinked
+  // so overlapping runs cannot race on inode replacement.
+  return readdirSync(home).filter((name) => name.startsWith(".omastoic-") && name !== ".omastoic-install.lock").sort();
 }
 
 // Content, mode and link target for every entry, so a failed run that leaves a
@@ -732,6 +734,302 @@ exit $rc
 
     rmSync(join(s.bin, "mv"));
     expect((await run(s)).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+async function waitForFile(path: string, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${path}`);
+    await Bun.sleep(20);
+  }
+}
+
+test.skipIf(unavailable.length > 0)("an overlapping first install cannot delete the other run's staging or completed target", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realRsync = Bun.which("rsync") ?? "/usr/bin/rsync";
+  s.stub("rsync", `
+if [[ -n \${OMASTOIC_TEST_PAUSE_RSYNC:-} ]]; then
+  for last in "$@"; do :; done
+  printf '%s\\n' "$last" > "$HOME/runA-staging"
+  printf 'live\\n' > "$last/a-live.txt"
+  : > "$HOME/runA-in-rsync"
+  for _ in $(seq 1 250); do
+    [[ -e "$HOME/runA-go" ]] && break
+    sleep 0.02
+  done
+  if [[ ! -f "$last/a-live.txt" ]]; then
+    echo "rsync: staging directory disappeared mid-copy" >&2
+    exit 23
+  fi
+fi
+exec ${JSON.stringify(realRsync)} "$@"
+`);
+  try {
+    rmSync(s.plugin, { recursive: true });
+    const runA = run(s, { OMASTOIC_TEST_PAUSE_RSYNC: "1" });
+    await waitForFile(join(s.home, "runA-in-rsync"));
+    const stagingA = readFileSync(join(s.home, "runA-staging"), "utf8").trim();
+
+    const runB = await run(s);
+    const stagingStillIntact = existsSync(join(stagingA, "a-live.txt"));
+
+    writeFileSync(join(s.home, "runA-go"), "go\n");
+    const resultA = await runA;
+
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(stagingStillIntact).toBe(true);
+    expect(runB.code).not.toBe(0);
+    expect(runB.stderr).toContain("already running");
+    expect(resultA.code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("an overlapping update cannot delete the other run's live staging directory", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realRsync = Bun.which("rsync") ?? "/usr/bin/rsync";
+  s.stub("rsync", `
+if [[ -n \${OMASTOIC_TEST_PAUSE_RSYNC:-} ]]; then
+  for last in "$@"; do :; done
+  printf '%s\\n' "$last" > "$HOME/runA-staging"
+  printf 'live\\n' > "$last/a-live.txt"
+  : > "$HOME/runA-in-rsync"
+  for _ in $(seq 1 250); do
+    [[ -e "$HOME/runA-go" ]] && break
+    sleep 0.02
+  done
+  if [[ ! -f "$last/a-live.txt" ]]; then
+    echo "rsync: staging directory disappeared mid-copy" >&2
+    exit 23
+  fi
+fi
+exec ${JSON.stringify(realRsync)} "$@"
+`);
+  try {
+    const runA = run(s, { OMASTOIC_TEST_PAUSE_RSYNC: "1" });
+    await waitForFile(join(s.home, "runA-in-rsync"));
+    const stagingA = readFileSync(join(s.home, "runA-staging"), "utf8").trim();
+
+    const runB = await run(s);
+    const stagingStillIntact = existsSync(join(stagingA, "a-live.txt"));
+
+    writeFileSync(join(s.home, "runA-go"), "go\n");
+    const resultA = await runA;
+
+    expect(stagingStillIntact).toBe(true);
+    expect(runB.code).not.toBe(0);
+    expect(runB.stderr).toContain("already running");
+    expect(resultA.code).toBe(0);
+    expect(existsSync(join(s.plugin, "old/keep.txt"))).toBe(false);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+function pathWithoutFlock(s: Sandbox) {
+  const dir = join(s.home, "no-flock-bin");
+  mkdirSync(dir, { recursive: true });
+  const tools = [
+    "bash", "cat", "chmod", "dirname", "env", "grep", "jq", "kill", "mkdir", "mv",
+    "python3", "readlink", "rm", "rsync", "seq", "sh", "sleep", "touch",
+  ];
+  for (const name of tools) {
+    const found = Bun.which(name);
+    if (found) symlinkSync(found, join(dir, name));
+  }
+  return `${s.bin}:${dir}`;
+}
+
+test.skipIf(unavailable.length > 0)("an overlapping run via a symlinked config directory shares the same lock", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const link = join(s.home, "cfg-link");
+  symlinkSync(s.config, link);
+  const realRsync = Bun.which("rsync") ?? "/usr/bin/rsync";
+  s.stub("rsync", `
+if [[ -n \${OMASTOIC_TEST_PAUSE_RSYNC:-} ]]; then
+  for last in "$@"; do :; done
+  printf '%s\\n' "$last" > "$HOME/runA-staging"
+  printf 'live\\n' > "$last/a-live.txt"
+  : > "$HOME/runA-in-rsync"
+  for _ in $(seq 1 250); do
+    [[ -e "$HOME/runA-go" ]] && break
+    sleep 0.02
+  done
+fi
+exec ${JSON.stringify(realRsync)} "$@"
+`);
+  try {
+    const runA = run(s, { OMASTOIC_TEST_PAUSE_RSYNC: "1" });
+    await waitForFile(join(s.home, "runA-in-rsync"));
+    const stagingA = readFileSync(join(s.home, "runA-staging"), "utf8").trim();
+
+    const runB = await run(s, { XDG_CONFIG_HOME: `${link}/` });
+    expect(runB.code).not.toBe(0);
+    expect(runB.stderr).toContain("already running");
+    expect(existsSync(join(stagingA, "a-live.txt"))).toBe(true);
+
+    writeFileSync(join(s.home, "runA-go"), "go\n");
+    expect((await runA).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("the lock file is hidden, not a directory, and a SIGKILLed run does not block the next run", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  s.stub("rsync", `
+if [[ -n \${OMASTOIC_TEST_KILL_SELF:-} ]]; then
+  kill -KILL "$PPID"
+  sleep 0.2
+fi
+exec ${JSON.stringify(Bun.which("rsync") ?? "/usr/bin/rsync")} "$@"
+`);
+  try {
+    const killed = await run(s, { OMASTOIC_TEST_KILL_SELF: "1" });
+    expect(killed.code).not.toBe(0);
+
+    const next = await run(s);
+    expect(next.code).toBe(0);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+
+    const lockPath = join(pluginHome(s), ".omastoic-install.lock");
+    if (Bun.which("flock")) {
+      expect(existsSync(lockPath)).toBe(true);
+      expect(lstatSync(lockPath).isFile()).toBe(true);
+      expect(lstatSync(lockPath).isDirectory()).toBe(false);
+    }
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a read-only plugin directory fails cleanly on lock creation without changing the install", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const before = snapshot(s.plugin);
+  chmodSync(pluginHome(s), 0o555);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/Could not (open|create) install lock/);
+    expect(snapshot(s.plugin)).toEqual(before);
+  } finally {
+    chmodSync(pluginHome(s), 0o755);
+    s.cleanup();
+  }
+});
+
+test.skipIf(unavailable.length > 0)("a background child started by post-swap shell commands does not hold the lock", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  s.stub("omarchy-shell", `
+if [[ \${1:-} == shell && \${2:-} == rescanPlugins ]]; then
+  ( sleep 5 ) >/dev/null 2>&1 &
+  echo $! > "$HOME/bg.pid"
+  if [[ -n \${OMASTOIC_TEST_KILL_AFTER_BG:-} ]]; then
+    kill -KILL "$PPID"
+    sleep 0.2
+  fi
+fi
+echo ok
+`);
+  try {
+    // Even if install.sh is SIGKILLed while the background child is alive,
+    // 9>&- ensures the child did not inherit the lock fd.
+    const killed = await run(s, { OMASTOIC_TEST_KILL_AFTER_BG: "1" });
+    expect(killed.code).not.toBe(0);
+    const second = await run(s);
+    expect(second.code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally {
+    const pidFile = join(s.home, "bg.pid");
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+    }
+    s.cleanup();
+  }
+});
+
+test.skipIf(unavailable.length > 0)("signals release the lock so the next run succeeds immediately", async () => {
+  for (const sig of ["INT", "TERM", "HUP"] as const) {
+    const s = sandbox();
+    hostStubs(s);
+    s.stub("rsync", `
+if [[ -n \${OMASTOIC_TEST_SIGNAL:-} ]]; then
+  kill -"$OMASTOIC_TEST_SIGNAL" "$PPID"
+  sleep 0.2
+  exit 1
+fi
+exec ${JSON.stringify(Bun.which("rsync") ?? "/usr/bin/rsync")} "$@"
+`);
+    try {
+      const interrupted = await run(s, { OMASTOIC_TEST_SIGNAL: sig });
+      expect(interrupted.code).not.toBe(0);
+      expect(leftovers(s)).toEqual([]);
+
+      const next = await run(s);
+      expect(next.code).toBe(0);
+      expect(leftovers(s)).toEqual([]);
+    } finally { s.cleanup(); }
+  }
+});
+
+test.skipIf(unavailable.length > 0)("a symlinked or directory lock path is refused without changing the install", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const before = snapshot(s.plugin);
+  const lockPath = join(pluginHome(s), ".omastoic-install.lock");
+  const outside = join(s.home, "outside-lock");
+  writeFileSync(outside, "keep\n");
+  try {
+    symlinkSync(outside, lockPath);
+    const symResult = await run(s);
+    expect(symResult.code).toBe(1);
+    expect(symResult.stderr).toContain("Refusing to use invalid install lock");
+    expect(snapshot(s.plugin)).toEqual(before);
+
+    rmSync(lockPath);
+    mkdirSync(lockPath);
+    const dirResult = await run(s);
+    expect(dirResult.code).toBe(1);
+    expect(dirResult.stderr).toContain("Refusing to use invalid install lock");
+    expect(snapshot(s.plugin)).toEqual(before);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("missing flock is refused before creating the plugin directory", async () => {
+  const s = sandbox();
+  const dir = pathWithoutFlock(s);
+  rmSync(pluginHome(s), { recursive: true });
+  try {
+    const result = await s.exec(["/bin/bash", script], { PATH: dir });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("flock is required; nothing was copied.");
+    expect(existsSync(pluginHome(s))).toBe(false);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed first install before the swap never removes a target it did not move into place", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  s.stub("rsync", `
+mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}"
+printf 'created elsewhere\\n' > "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}/keep.txt"
+echo "simulated copy failure" >&2
+exit 1
+`);
+  try {
+    rmSync(s.plugin, { recursive: true });
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(readFileSync(join(s.plugin, "keep.txt"), "utf8")).toBe("created elsewhere\n");
     expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });

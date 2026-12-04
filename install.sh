@@ -27,7 +27,7 @@ native=0
 if [[ -f $launcher ]] && grep -q '/usr/lib/omarchy-screensaver/' "$launcher"; then
   native=1
 fi
-dependencies=(bun omarchy systemctl jq python3 rsync)
+dependencies=(bun omarchy systemctl jq python3 rsync flock)
 if [[ $native -eq 0 ]]; then
   dependencies+=(ttfx)
 fi
@@ -41,24 +41,31 @@ mkdir -p "$plugin_home"
 plugin_home="$(cd "$plugin_home" && pwd -P)"
 target="$plugin_home/$plugin_id"
 
-if [[ -L $target || -e $target/.git || $root == "$target" ]]; then
-  echo "Refusing to overwrite a linked/Git-managed plugin or copy onto itself: $target" >&2
-  exit 1
-fi
-if [[ -e $target ]] && ! jq -e --arg id "$plugin_id" '.id == $id' "$target/manifest.json" >/dev/null 2>&1; then
-  echo "Refusing to overwrite an unrelated directory: $target" >&2
-  exit 1
-fi
+refuse_protected_target() {
+  if [[ -L $target || -e $target/.git || $root == "$target" ]]; then
+    echo "Refusing to overwrite a linked/Git-managed plugin or copy onto itself: $target" >&2
+    exit 1
+  fi
+}
 
+refuse_unrelated_target() {
+  if [[ -e $target ]] && ! jq -e --arg id "$plugin_id" '.id == $id' "$target/manifest.json" >/dev/null 2>&1 9>&-; then
+    echo "Refusing to overwrite an unrelated directory: $target" >&2
+    exit 1
+  fi
+}
+
+refuse_protected_target
+
+lock_file="$plugin_home/.omastoic-install.lock"
+lock_held=0
 staging=""
 staging_owner=""
 backup=""
 backup_owner=""
 swapped=0
+swap_attempted=0
 target_before=0
-if [[ -e $target ]]; then
-  target_before=1
-fi
 
 new_token() {
   printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM"
@@ -72,6 +79,34 @@ remove_dir() {
   # make it writable and try once more.
   chmod -R u+w -- "$path" 2>/dev/null || true
   rm -rf -- "$path"
+}
+
+# Hold a kernel flock on a persistent hidden file in plugin_home (never
+# unlinked, so overlapping runs cannot race on inode replacement).
+acquire_lock() {
+  if [[ -L $lock_file || -d $lock_file ]]; then
+    echo "Refusing to use invalid install lock: $lock_file" >&2
+    return 1
+  fi
+  if ! { exec 9>>"$lock_file"; } 2>/dev/null; then
+    echo "Could not open install lock: $lock_file" >&2
+    return 1
+  fi
+  if ! flock -n 9; then
+    exec 9>&-
+    echo "Another Omastoic install is already running for $target." >&2
+    return 1
+  fi
+  lock_held=1
+}
+
+release_lock() {
+  if [[ $lock_held -eq 0 ]]; then
+    return 0
+  fi
+  flock -u 9 2>/dev/null || true
+  exec 9>&-
+  lock_held=0
 }
 
 # Older runs may have written the target with a trailing or doubled slash.
@@ -142,38 +177,50 @@ cleanup() {
   set +e
   trap - EXIT
   trap '' INT TERM HUP
-  if [[ $swapped -eq 0 ]]; then
-    if [[ -n $backup && -e $backup ]]; then
-      remove_dir "$target"
-      if ! mv -T -- "$backup" "$target"; then
-        echo "Could not restore the previous install from $backup; leaving it in place." >&2
+  if [[ $lock_held -eq 1 ]]; then
+    if [[ $swapped -eq 0 ]]; then
+      if [[ -n $backup && -e $backup ]]; then
+        remove_dir "$target"
+        if ! mv -T -- "$backup" "$target"; then
+          echo "Could not restore the previous install from $backup; leaving it in place." >&2
+        fi
+      elif [[ $target_before -eq 0 && $swap_attempted -eq 1 && -n $staging && ! -e $staging ]]; then
+        # This run renamed its staging copy into place on a first install, then
+        # exited before swapped=1. A failed first install must leave no target.
+        remove_dir "$target"
       fi
-    elif [[ $target_before -eq 0 ]]; then
-      # A first install that was renamed into place but not marked swapped.
-      # A failed run must leave no target behind.
-      remove_dir "$target"
+    fi
+    if [[ -n $staging ]]; then
+      remove_dir "$staging"
+    fi
+    if [[ -n $staging_owner && ! -e $staging && ! -L $staging ]]; then
+      rm -f -- "$staging_owner"
+    fi
+    if [[ -n $backup && -e $backup && $swapped -eq 1 ]]; then
+      if ! remove_dir "$backup"; then
+        echo "Could not remove the previous install backup: $backup" >&2
+      fi
+    fi
+    if [[ -n $backup_owner && ! -e $backup && ! -L $backup ]]; then
+      rm -f -- "$backup_owner"
     fi
   fi
-  if [[ -n $staging ]]; then
-    remove_dir "$staging"
-  fi
-  if [[ -n $staging_owner && ! -e $staging && ! -L $staging ]]; then
-    rm -f -- "$staging_owner"
-  fi
-  if [[ -n $backup && -e $backup && $swapped -eq 1 ]]; then
-    if ! remove_dir "$backup"; then
-      echo "Could not remove the previous install backup: $backup" >&2
-    fi
-  fi
-  if [[ -n $backup_owner && ! -e $backup && ! -L $backup ]]; then
-    rm -f -- "$backup_owner"
-  fi
+  release_lock
   exit "$status"
 }
 trap cleanup EXIT
+trap '' INT TERM HUP
+acquire_lock || exit 1
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+refuse_protected_target
+refuse_unrelated_target
+
+if [[ -e $target ]]; then
+  target_before=1
+fi
 
 cleanup_stale
 
@@ -192,12 +239,12 @@ if ! rsync -a \
   --exclude assets/sources --exclude assets/local --exclude assets/originals \
   --exclude assets/portraits \
   --exclude demo.mp4 --exclude preview.gif \
-  "$root/" "$staging/"; then
+  "$root/" "$staging/" 9>&-; then
   echo "Copy failed; the installed plugin was not changed: $target" >&2
   exit 1
 fi
 
-if ! omarchy plugin validate "$staging"; then
+if ! omarchy plugin validate "$staging" 9>&-; then
   echo "Validation failed; the installed plugin was not changed: $target" >&2
   exit 1
 fi
@@ -215,6 +262,9 @@ if [[ -e $target ]]; then
   fi
 fi
 
+if [[ -z $backup && $target_before -eq 0 ]]; then
+  swap_attempted=1
+fi
 if ! mv -T -- "$staging" "$target"; then
   if [[ -n $backup ]]; then
     echo "Could not swap the new install into place; restoring the previous install." >&2
@@ -240,15 +290,15 @@ staging_owner=""
 
 echo "→ $target"
 
-if omarchy-shell shell ping >/dev/null 2>&1; then
-  omarchy-shell shell rescanPlugins
-  if omarchy plugin list --json 2>/dev/null | jq -e --arg id "$plugin_id" 'any(.[]; .id == $id and .enabled == true)' >/dev/null; then
+if omarchy-shell shell ping >/dev/null 2>&1 9>&-; then
+  omarchy-shell shell rescanPlugins 9>&-
+  if omarchy plugin list --json 2>/dev/null 9>&- | jq -e --arg id "$plugin_id" 'any(.[]; .id == $id and .enabled == true)' >/dev/null 9>&-; then
     echo "→ $plugin_id already enabled"
   else
-    omarchy plugin enable "$plugin_id"
+    omarchy plugin enable "$plugin_id" 9>&-
   fi
 else
   echo "→ shell not running; later: omarchy plugin enable $plugin_id"
 fi
 
-"$target/bin/omastoic" setup --on-first
+"$target/bin/omastoic" setup --on-first 9>&-
