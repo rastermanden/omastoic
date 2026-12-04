@@ -14,16 +14,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { entryPoints, hostShell, root } from "./check-qml.ts";
 
+const author = (slug: string, name: string, dates: string, selected: boolean) => ({ slug, name, dates, custom: false, selected });
+const sample = (slug: string, name: string, dates: string) => ({
+  slug, name, dates, custom: false, id: `${slug}-1`, citation: "Meditations IX.1", text: "A line.", portrait: "", fullPortrait: "",
+});
+
 export const STATE_JSON = {
   settings: { interval: 90, authors: ["marcus", "seneca"] },
   summary: "Marcus Aurelius, Seneca · every 90s",
   allAuthors: false,
+  backend: "ttfx",
+  intervalApplied: true,
   authors: [
-    { slug: "marcus", name: "Marcus Aurelius", dates: "AD 121 – 180", selected: true },
-    { slug: "seneca", name: "Seneca", dates: "c. 4 BC – AD 65", selected: true },
-    { slug: "zeno", name: "Zeno of Citium", dates: "c. 334 – 262 BC", selected: false },
+    author("marcus", "Marcus Aurelius", "AD 121 – 180", true),
+    author("seneca", "Seneca", "c. 4 BC – AD 65", true),
+    author("zeno", "Zeno of Citium", "c. 334 – 262 BC", false),
+  ],
+  samples: [
+    sample("marcus", "Marcus Aurelius", "AD 121 – 180"),
+    sample("seneca", "Seneca", "c. 4 BC – AD 65"),
+    sample("zeno", "Zeno of Citium", "c. 334 – 262 BC"),
   ],
   customQuotes: 1,
+  custom: [{ id: "c1", author: "marcus", name: "Marcus Aurelius", citation: "Letters 1", text: "Mine." }],
   customQuotesError: "",
   configPath: "/dev/null",
   quotesPath: "/dev/null",
@@ -68,7 +81,7 @@ export function fixture(): string {
   cpSync(panel, join(dir, relative));
   for (const module of ["Commons", "Ui"]) symlinkSync(join(host, module), join(dir, module));
   mkdirSync(join(dir, "bin"));
-  const applied = { ...STATE_JSON, settings: { interval: 30, authors: ["marcus", "seneca", "zeno"] }, summary: "Marcus Aurelius, Seneca, Zeno of Citium · every 30s", customQuotes: 2 };
+  const applied = { ...STATE_JSON, settings: { interval: 90, authors: ["marcus", "seneca", "zeno"] }, summary: "Marcus Aurelius, Seneca, Zeno of Citium · every 90s" };
   const cli = fakeCli(JSON.stringify(STATE_JSON, null, 2), JSON.stringify(applied, null, 2), dir);
   writeFileSync(join(dir, "bin/omastoic"), cli);
   chmodSync(join(dir, "bin/omastoic"), 0o755);
@@ -76,7 +89,8 @@ export function fixture(): string {
   return dir;
 }
 
-// Loads the panel, waits for the state, edits it, saves, then reports.
+// Loads the panel, waits for the state, picks a third author (the panel
+// applies on its own, with no Save), then reports.
 const HARNESS = `import QtQuick
 import Quickshell
 import "ui"
@@ -85,7 +99,7 @@ ShellRoot {
   Item {
     Panel {
       id: panel
-      onSummaryChanged: console.log("summary:", panel.summary)
+      onNoticeChanged: console.log("notice:", panel.notice)
       onErrorChanged: console.log("error:", panel.error)
     }
     Timer {
@@ -95,27 +109,14 @@ ShellRoot {
     Timer {
       interval: 1800; running: true; repeat: false
       onTriggered: {
-        console.log("loaded:", panel.interval, panel.selectedAuthors.join(","), panel.customQuotes, "error=" + panel.error)
-        // A partial pick turns "all" on; "all" turned off picks nobody, and nobody blocks Save.
-        panel.toggleAll()
-        console.log("toggled on:", panel.selectedAuthors.join(","), panel.allPicked)
-        panel.toggleAll()
-        console.log("toggled off:", panel.selectedAuthors.length, panel.blocker !== "")
-        // A half-filled quote blocks Save and survives it.
-        panel.selectedAuthors = ["marcus"]
-        panel.newCitation = "Meditations IX.1"
-        panel.save()
-        console.log("half quote:", panel.busy, panel.newCitation, panel.blocker)
-        panel.interval = 30
-        panel.selectedAuthors = ["marcus", "seneca", "zeno"]
-        panel.newCitation = "Meditations IX.1"
-        panel.newText = "A line the panel added."
-        panel.save()
+        console.log("loaded:", panel.interval, panel.selectedAuthors.join(","), panel.custom.length, "error=" + panel.error)
+        panel.toggleAuthor("zeno")
+        console.log("picked:", panel.selectedAuthors.join(","))
       }
     }
     Timer {
-      interval: 3200; running: true; repeat: false
-      onTriggered: console.log("saved:", panel.interval, panel.selectedAuthors.join(","), panel.error)
+      interval: 3600; running: true; repeat: false
+      onTriggered: console.log("applied:", panel.interval, panel.selectedAuthors.join(","), "error=" + panel.error, "notice=" + panel.notice)
     }
   }
 }
@@ -149,12 +150,9 @@ if (import.meta.main) {
   } else {
     console.log(result.log.trim());
     for (const needle of [
-      "summary:",
       "loaded: 90 marcus,seneca 1 error=\n",
-      "toggled on: marcus,seneca,zeno true",
-      "toggled off: 0 true",
-      "half quote: false Meditations IX.1 Your quote needs quote text",
-      "saved: 30 marcus,seneca,zeno ",
+      "picked: marcus,seneca,zeno",
+      "applied: 90 marcus,seneca,zeno error=",
     ]) {
       if (!result.log.includes(needle)) {
         console.error(`qml smoke: missing ${JSON.stringify(needle)}`);
@@ -163,10 +161,10 @@ if (import.meta.main) {
     }
     const payload = JSON.parse(result.payload || "null");
     const header = readFileSync(join(root, "manifest.json"), "utf8");
-    if (payload?.interval !== 30 || payload?.authors?.length !== 3 || payload?.addQuote?.citation !== "Meditations IX.1") {
+    if (payload?.interval !== 90 || payload?.authors?.join(",") !== "marcus,seneca,zeno") {
       console.error("qml smoke: unexpected apply payload");
       process.exit(1);
     }
-    console.log(`qml smoke: the panel runs, renders and saves (${JSON.parse(header).id})`);
+    console.log(`qml smoke: the panel runs, renders and applies (${JSON.parse(header).id})`);
   }
 }
