@@ -1,0 +1,243 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { root, sandbox } from "./sandbox.ts";
+import { PLUGIN_ID } from "../src/plugin-id.ts";
+
+// install.sh must never touch the live plugin until a complete, validated copy
+// is ready. These tests run the real script with a temp HOME/XDG tree and stub
+// host commands, then compare the whole installed tree before and after.
+type Sandbox = ReturnType<typeof sandbox>;
+
+const script = join(root, "install.sh");
+const unavailable = ["rsync", "jq", "python3"].filter((name) => !Bun.which(name));
+
+function pluginHome(s: Sandbox) {
+  return dirname(s.plugin);
+}
+
+function leftovers(s: Sandbox) {
+  const home = pluginHome(s);
+  if (!existsSync(home)) return [];
+  return readdirSync(home).filter((name) => name.startsWith(".omastoic-")).sort();
+}
+
+// Content, mode and link target for every entry, so a failed run that leaves a
+// touched file, a changed mode or a missing file fails the check.
+function snapshot(dir: string): string[] {
+  const rows: string[] = [];
+  const walk = (current: string, rel: string) => {
+    for (const name of readdirSync(current).sort()) {
+      const path = join(current, name);
+      const relPath = rel ? `${rel}/${name}` : name;
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) rows.push(`${relPath} -> ${readlinkSync(path)}`);
+      else if (stat.isDirectory()) {
+        rows.push(`${relPath}/ ${stat.mode & 0o7777}`);
+        walk(path, relPath);
+      } else {
+        const hash = createHash("sha256").update(readFileSync(path)).digest("hex");
+        rows.push(`${relPath} ${stat.mode & 0o7777} ${hash}`);
+      }
+    }
+  };
+  walk(dir, "");
+  return rows;
+}
+
+function hostStubs(s: Sandbox) {
+  s.stub("omarchy", `
+printf '%s\\n' "$*" >> "$HOME/omarchy.log"
+if [[ \${1:-} == plugin && \${2:-} == validate ]]; then
+  if [[ -n \${OMASTOIC_TEST_VALIDATE_FAIL:-} ]]; then
+    echo "staged plugin is invalid" >&2
+    exit 1
+  fi
+fi
+if [[ \${1:-} == plugin && \${2:-} == list ]]; then echo '[]'; fi
+exit 0
+`);
+  // An old install with a sentinel file, so a partial copy is visible.
+  s.put(join(s.plugin, "old/keep.txt"), "old install\n");
+}
+
+function run(s: Sandbox, extra: Record<string, string> = {}) {
+  return s.exec(["bash", script], extra);
+}
+
+function validatedPath(s: Sandbox) {
+  const lines = readFileSync(join(s.home, "omarchy.log"), "utf8").split("\n");
+  const line = lines.filter((entry) => entry.startsWith("plugin validate ")).at(-1);
+  if (!line) throw new Error("install.sh did not validate a copy");
+  return line.slice("plugin validate ".length);
+}
+
+test.skipIf(unavailable.length > 0)("stages a sibling copy, validates it, then renames it into place", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const before = snapshot(s.plugin);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(0);
+    const staged = validatedPath(s);
+    expect(staged).not.toBe(s.plugin);
+    expect(dirname(staged)).toBe(pluginHome(s));
+    expect(staged.split("/").at(-1)).toMatch(/^\.omastoic-staging\./);
+    expect(staged.split("/").at(-1)).not.toBe(PLUGIN_ID);
+    expect(snapshot(s.plugin)).not.toEqual(before);
+    expect(existsSync(join(s.plugin, "old/keep.txt"))).toBe(false);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed copy leaves the old install byte-for-byte intact", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  s.stub("rsync", 'echo "simulated copy failure" >&2; exit 1');
+  const before = snapshot(s.plugin);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Copy failed");
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed validation leaves the old install byte-for-byte intact", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const before = snapshot(s.plugin);
+  try {
+    const result = await run(s, { OMASTOIC_TEST_VALIDATE_FAIL: "1" });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Validation failed");
+    expect(validatedPath(s)).not.toBe(s.plugin);
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed swap restores the old install and leaves nothing behind", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  s.stub("mv", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-staging.*) echo "simulated rename failure" >&2; exit 1 ;;
+  esac
+done
+exec ${JSON.stringify(realMv)} "$@"
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("swap");
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("two runs in a row give the same install and no leftovers", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  try {
+    expect((await run(s)).code).toBe(0);
+    const first = snapshot(s.plugin);
+    expect((await run(s)).code).toBe(0);
+    expect(snapshot(s.plugin)).toEqual(first);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a run after an interrupted copy cleans the partial staging copy and succeeds", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  s.stub("rsync", `
+for last in "$@"; do :; done
+mkdir -p "$last"
+printf 'partial\\n' > "$last/partial.txt"
+kill -TERM "$PPID"
+exit 143
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const interrupted = await run(s);
+    expect(interrupted.code).not.toBe(0);
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+
+    rmSync(join(s.bin, "rsync"));
+    expect((await run(s)).code).toBe(0);
+    expect(existsSync(join(s.plugin, "old/keep.txt"))).toBe(false);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("leftovers from a killed run are cleaned up or restored safely", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const token = "dead-1234-5678";
+  const stage = join(pluginHome(s), `.omastoic-staging.${token}`);
+  mkdirSync(stage, { recursive: true });
+  writeFileSync(join(stage, "partial.txt"), "partial\n");
+  writeFileSync(join(pluginHome(s), `.omastoic-staging-owner.${token}`), `${s.plugin}\n`);
+  const backup = join(pluginHome(s), `.omastoic-backup.${token}`);
+  mkdirSync(backup, { recursive: true });
+  writeFileSync(join(backup, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+  writeFileSync(join(pluginHome(s), `.omastoic-backup-owner.${token}`), `${s.plugin}\n`);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(0);
+    expect(existsSync(stage)).toBe(false);
+    expect(existsSync(backup)).toBe(false);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a first install works and a failed first install leaves no target", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  try {
+    rmSync(s.plugin, { recursive: true });
+    expect((await run(s)).code).toBe(0);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+
+    rmSync(s.plugin, { recursive: true });
+    s.stub("rsync", 'echo "simulated copy failure" >&2; exit 1');
+    const failed = await run(s);
+    expect(failed.code).toBe(1);
+    expect(existsSync(s.plugin)).toBe(false);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("existing refusals still protect linked and unrelated targets", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const outside = join(s.home, "outside-plugin");
+  s.put(join(outside, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+  try {
+    rmSync(s.plugin, { recursive: true });
+    symlinkSync(outside, s.plugin);
+    const linked = await run(s);
+    expect(linked.code).toBe(1);
+    expect(linked.stderr).toContain("Refusing to overwrite a linked/Git-managed plugin");
+    expect(lstatSync(s.plugin).isSymbolicLink()).toBe(true);
+
+    rmSync(s.plugin);
+    s.put(join(s.plugin, "manifest.json"), JSON.stringify({ id: "someone.else" }));
+    s.put(join(s.plugin, "keep.txt"), "private data\n");
+    const unrelated = await run(s);
+    expect(unrelated.code).toBe(1);
+    expect(unrelated.stderr).toContain("Refusing to overwrite an unrelated directory");
+    expect(readFileSync(join(s.plugin, "keep.txt"), "utf8")).toBe("private data\n");
+    expect(readFileSync(join(s.plugin, "manifest.json"), "utf8")).toContain("someone.else");
+  } finally { s.cleanup(); }
+});

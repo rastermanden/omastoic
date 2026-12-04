@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Manual install from a checkout, for people who did not use
-# `omarchy plugin add`. Copies a clean tree into the Omarchy plugins
-# directory, enables the service, and runs the same `omastoic setup`
+# `omarchy plugin add`. Copies a clean tree into a hidden staging directory
+# next to the target, validates that copy, then renames it into the Omarchy
+# plugins directory. The installed plugin is not touched until the copy is
+# complete and valid. Enables the service, and runs the same `omastoic setup`
 # the shell service runs on first load.
 set -euo pipefail
 
@@ -36,18 +38,141 @@ if [[ -e $target ]] && ! jq -e --arg id "$plugin_id" '.id == $id' "$target/manif
   echo "Refusing to overwrite an unrelated directory: $target" >&2
   exit 1
 fi
-mkdir -p "$target"
-rsync -a --delete \
+
+mkdir -p "$plugin_home"
+
+staging=""
+staging_owner=""
+backup=""
+backup_owner=""
+swapped=0
+
+new_token() {
+  printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM"
+}
+
+# Directories left by an earlier run that was killed before its trap could
+# run. A directory is ours only when its sidecar names this exact target.
+cleanup_stale() {
+  local dir owner token
+  shopt -s nullglob
+  for dir in "$plugin_home"/.omastoic-staging.*; do
+    [[ -d $dir ]] || continue
+    token="${dir##*.}"
+    owner="$plugin_home/.omastoic-staging-owner.$token"
+    [[ -f $owner ]] && [[ "$(cat "$owner")" == "$target" ]] || continue
+    rm -rf -- "$dir"
+    rm -f -- "$owner"
+  done
+  for dir in "$plugin_home"/.omastoic-backup.*; do
+    [[ -d $dir ]] || continue
+    token="${dir##*.}"
+    owner="$plugin_home/.omastoic-backup-owner.$token"
+    [[ -f $owner ]] && [[ "$(cat "$owner")" == "$target" ]] || continue
+    if [[ ! -e $target ]]; then
+      mv -T -- "$dir" "$target" || rm -rf -- "$dir"
+    else
+      rm -rf -- "$dir"
+    fi
+    rm -f -- "$owner"
+  done
+  for owner in "$plugin_home"/.omastoic-staging-owner.* "$plugin_home"/.omastoic-backup-owner.*; do
+    [[ -f $owner ]] || continue
+    [[ "$(cat "$owner")" == "$target" ]] || continue
+    token="${owner##*.}"
+    if [[ ! -e "$plugin_home/.omastoic-staging.$token" && ! -e "$plugin_home/.omastoic-backup.$token" ]]; then
+      rm -f -- "$owner"
+    fi
+  done
+  shopt -u nullglob
+}
+
+# Runs on success and on every failure, including SIGINT and SIGTERM. Until the
+# swap completes, a backup means the previous install goes back unchanged.
+cleanup() {
+  local status=$?
+  set +e
+  trap - EXIT INT TERM
+  if [[ -n $staging && -e $staging ]]; then
+    rm -rf -- "$staging"
+  fi
+  if [[ -n $staging_owner ]]; then
+    rm -f -- "$staging_owner"
+  fi
+  if [[ -n $backup && -e $backup ]]; then
+    if [[ $swapped -eq 0 ]]; then
+      rm -rf -- "$target"
+      mv -T -- "$backup" "$target"
+    else
+      rm -rf -- "$backup"
+    fi
+  fi
+  if [[ -n $backup_owner ]]; then
+    rm -f -- "$backup_owner"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cleanup_stale
+
+staging="$plugin_home/.omastoic-staging.$(new_token)"
+while [[ -e $staging || -e "$plugin_home/.omastoic-staging-owner.${staging##*.}" ]]; do
+  staging="$plugin_home/.omastoic-staging.$(new_token)"
+done
+staging_owner="$plugin_home/.omastoic-staging-owner.${staging##*.}"
+mkdir "$staging"
+printf '%s\n' "$target" > "$staging_owner"
+
+if ! rsync -a \
   --exclude node_modules --exclude .git --exclude .agents --exclude .claude --exclude .cursor \
   --exclude .gemini --exclude AGENTS.md --exclude CLAUDE.md --exclude GEMINI.md \
   --exclude .github/copilot-instructions.md --exclude bun.lock --exclude '*.bak.*' \
   --exclude assets/sources --exclude assets/local --exclude assets/originals \
   --exclude assets/portraits \
   --exclude demo.mp4 --exclude preview.gif \
-  "$root/" "$target/"
-echo "→ $target"
+  "$root/" "$staging/"; then
+  echo "Copy failed; the installed plugin was not changed: $target" >&2
+  exit 1
+fi
 
-omarchy plugin validate "$target"
+if ! omarchy plugin validate "$staging"; then
+  echo "Validation failed; the installed plugin was not changed: $target" >&2
+  exit 1
+fi
+
+if [[ -e $target ]]; then
+  backup="$plugin_home/.omastoic-backup.$(new_token)"
+  while [[ -e $backup || -e "$plugin_home/.omastoic-backup-owner.${backup##*.}" ]]; do
+    backup="$plugin_home/.omastoic-backup.$(new_token)"
+  done
+  backup_owner="$plugin_home/.omastoic-backup-owner.${backup##*.}"
+  printf '%s\n' "$target" > "$backup_owner"
+  if ! mv -T -- "$target" "$backup"; then
+    echo "Could not move the current install aside; nothing was changed: $target" >&2
+    exit 1
+  fi
+fi
+
+if ! mv -T -- "$staging" "$target"; then
+  echo "Could not swap the new install into place; restoring the previous install." >&2
+  exit 1
+fi
+swapped=1
+staging=""
+
+if [[ -n $backup ]]; then
+  rm -rf -- "$backup"
+  rm -f -- "$backup_owner"
+  backup=""
+  backup_owner=""
+fi
+rm -f -- "$staging_owner"
+staging_owner=""
+
+echo "→ $target"
 
 if omarchy-shell shell ping >/dev/null 2>&1; then
   omarchy-shell shell rescanPlugins

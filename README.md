@@ -68,11 +68,12 @@ it names, then run `omastoic setup`. Setup does not turn the Stoics back on
 after `off` or after the plugin is disabled.
 
 From a checkout, `./install.sh` checks those dependencies (and `rsync`) and
-copies into the plugins directory. The copy is not a Git checkout: update the
-source and run `./install.sh` again. `omarchy plugin update` only updates
-Git-managed installs. The copy refuses a linked plugin, a Git checkout, or an
-unrelated directory. Coming from the 1.x id `omastoic`, remove that plugin
-before adding this one.
+copies into the plugins directory. It validates a staged copy before swapping
+it in, so a failed copy or validation leaves the current install unchanged. The
+copy is not a Git checkout: update the source and run `./install.sh` again.
+`omarchy plugin update` only updates Git-managed installs. The copy refuses a
+linked plugin, a Git checkout, or an unrelated directory. Coming from the 1.x
+id `omastoic`, remove that plugin before adding this one.
 
 ## Update
 
