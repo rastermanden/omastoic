@@ -11,8 +11,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The manual installer no longer leaves a half-updated plugin when the copy or
-  validation fails. It validates a staged copy and keeps the previous install
-  until the new one is in place (#190).
+  validation fails. It validates a staged copy, keeps the previous install
+  until the new one is in place, and locks `.omastoic-install.lock` in the
+  plugins directory so overlapping runs do not interfere (#190, #201).
 - The release preflight scanner assembles the `sudo` and `pkexec` words in its
   download-pipe pattern from separate string pieces, so the marketplace
   Automated Security Baseline no longer reports a `privilege` capability for

@@ -84,13 +84,19 @@ remove_dir() {
 # Hold a kernel flock on a persistent hidden file in plugin_home (never
 # unlinked, so overlapping runs cannot race on inode replacement).
 acquire_lock() {
-  if [[ -L $lock_file || -d $lock_file ]]; then
+  if [[ ! -w $plugin_home ]]; then
+    echo "Plugin directory is not writable: $plugin_home" >&2
+    return 1
+  fi
+  if [[ -L $lock_file || ( -e $lock_file && ! -f $lock_file ) ]]; then
     echo "Refusing to use invalid install lock: $lock_file" >&2
     return 1
   fi
   if ! { exec 9>>"$lock_file"; } 2>/dev/null; then
-    echo "Could not open install lock: $lock_file" >&2
-    return 1
+    if [[ ! -f $lock_file ]] || ! { exec 9<"$lock_file"; } 2>/dev/null; then
+      echo "Could not open install lock: $lock_file" >&2
+      return 1
+    fi
   fi
   if ! flock -n 9; then
     exec 9>&-
@@ -209,11 +215,10 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-trap '' INT TERM HUP
-acquire_lock || exit 1
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+acquire_lock || exit 1
 
 refuse_protected_target
 refuse_unrelated_target
@@ -248,6 +253,13 @@ if ! omarchy plugin validate "$staging" 9>&-; then
   echo "Validation failed; the installed plugin was not changed: $target" >&2
   exit 1
 fi
+
+if [[ $target_before -eq 0 && ( -e $target || -L $target ) ]]; then
+  echo "Refusing to overwrite a target that appeared during install: $target" >&2
+  exit 1
+fi
+refuse_protected_target
+refuse_unrelated_target
 
 if [[ -e $target ]]; then
   backup="$plugin_home/.omastoic-backup.$(new_token)"

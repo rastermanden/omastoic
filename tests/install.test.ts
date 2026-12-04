@@ -899,26 +899,50 @@ exec ${JSON.stringify(Bun.which("rsync") ?? "/usr/bin/rsync")} "$@"
     expect(leftovers(s)).toEqual([]);
 
     const lockPath = join(pluginHome(s), ".omastoic-install.lock");
-    if (Bun.which("flock")) {
-      expect(existsSync(lockPath)).toBe(true);
-      expect(lstatSync(lockPath).isFile()).toBe(true);
-      expect(lstatSync(lockPath).isDirectory()).toBe(false);
-    }
+    expect(existsSync(lockPath)).toBe(true);
+    expect(lstatSync(lockPath).isFile()).toBe(true);
+    expect(lstatSync(lockPath).isDirectory()).toBe(false);
+    expect(readdirSync(pluginHome(s)).filter((name) => name.startsWith(".omastoic-"))).toEqual([".omastoic-install.lock"]);
   } finally { s.cleanup(); }
 });
 
-test.skipIf(unavailable.length > 0)("a read-only plugin directory fails cleanly on lock creation without changing the install", async () => {
+test.skipIf(unavailable.length > 0)("a read-only plugin directory fails cleanly with or without an existing lock file", async () => {
   const s = sandbox();
   hostStubs(s);
   const before = snapshot(s.plugin);
   chmodSync(pluginHome(s), 0o555);
   try {
-    const result = await run(s);
-    expect(result.code).toBe(1);
-    expect(result.stderr).toMatch(/Could not (open|create) install lock/);
+    const withoutLock = await run(s);
+    expect(withoutLock.code).toBe(1);
+    expect(withoutLock.stderr).toContain("Plugin directory is not writable");
+    expect(snapshot(s.plugin)).toEqual(before);
+
+    chmodSync(pluginHome(s), 0o755);
+    writeFileSync(join(pluginHome(s), ".omastoic-install.lock"), "");
+    chmodSync(pluginHome(s), 0o555);
+    const withLock = await run(s);
+    expect(withLock.code).toBe(1);
+    expect(withLock.stderr).toContain("Plugin directory is not writable");
     expect(snapshot(s.plugin)).toEqual(before);
   } finally {
     chmodSync(pluginHome(s), 0o755);
+    s.cleanup();
+  }
+});
+
+test.skipIf(unavailable.length > 0)("a read-only lock file in a writable plugin directory does not block installs", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const lockPath = join(pluginHome(s), ".omastoic-install.lock");
+  writeFileSync(lockPath, "");
+  chmodSync(lockPath, 0o444);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally {
+    chmodSync(lockPath, 0o644);
     s.cleanup();
   }
 });
@@ -981,7 +1005,7 @@ exec ${JSON.stringify(Bun.which("rsync") ?? "/usr/bin/rsync")} "$@"
   }
 });
 
-test.skipIf(unavailable.length > 0)("a symlinked or directory lock path is refused without changing the install", async () => {
+test.skipIf(unavailable.length > 0)("a symlinked, directory, or FIFO lock path is refused without changing the install", async () => {
   const s = sandbox();
   hostStubs(s);
   const before = snapshot(s.plugin);
@@ -1001,6 +1025,15 @@ test.skipIf(unavailable.length > 0)("a symlinked or directory lock path is refus
     expect(dirResult.code).toBe(1);
     expect(dirResult.stderr).toContain("Refusing to use invalid install lock");
     expect(snapshot(s.plugin)).toEqual(before);
+
+    rmSync(lockPath, { recursive: true });
+    if (Bun.which("mkfifo")) {
+      expect((await s.exec(["mkfifo", lockPath])).code).toBe(0);
+      const fifoResult = await run(s);
+      expect(fifoResult.code).toBe(1);
+      expect(fifoResult.stderr).toContain("Refusing to use invalid install lock");
+      expect(snapshot(s.plugin)).toEqual(before);
+    }
   } finally { s.cleanup(); }
 });
 
@@ -1020,6 +1053,8 @@ test.skipIf(unavailable.length > 0)("a failed first install before the swap neve
   const s = sandbox();
   hostStubs(s);
   s.stub("rsync", `
+for last in "$@"; do :; done
+rm -rf -- "$last"
 mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}"
 printf 'created elsewhere\\n' > "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}/keep.txt"
 echo "simulated copy failure" >&2
@@ -1030,6 +1065,80 @@ exit 1
     const result = await run(s);
     expect(result.code).toBe(1);
     expect(readFileSync(join(s.plugin, "keep.txt"), "utf8")).toBe("created elsewhere\n");
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed first-install swap leaves a foreign target intact when staging was not moved", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  s.stub("mv", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-staging.*)
+      mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}"
+      printf 'foreign\\n' > "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}/keep.txt"
+      echo "simulated swap failure" >&2
+      exit 1 ;;
+  esac
+done
+exec ${JSON.stringify(realMv)} "$@"
+`);
+  try {
+    rmSync(s.plugin, { recursive: true });
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(readFileSync(join(s.plugin, "keep.txt"), "utf8")).toBe("foreign\n");
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a target appearing or turning protected during validation is refused and kept intact", async () => {
+  const s = sandbox();
+  s.stub("omarchy", `
+if [[ \${1:-} == plugin && \${2:-} == validate ]]; then
+  if [[ -n \${OMASTOIC_TEST_PLANT_FIRST:-} ]]; then
+    mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}"
+    printf 'external\\n' > "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}/precious.txt"
+  fi
+  if [[ -n \${OMASTOIC_TEST_PLANT_GIT:-} ]]; then
+    mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}/.git"
+    printf 'ref: refs/heads/main\\n' > "$XDG_CONFIG_HOME/omarchy/plugins/${PLUGIN_ID}/.git/HEAD"
+  fi
+fi
+if [[ \${1:-} == plugin && \${2:-} == list ]]; then echo '[]'; fi
+exit 0
+`);
+  try {
+    // First install: directory created externally during validation must not be overwritten.
+    rmSync(s.plugin, { recursive: true });
+    const first = await run(s, { OMASTOIC_TEST_PLANT_FIRST: "1" });
+    expect(first.code).toBe(1);
+    expect(first.stderr).toContain("target that appeared during install");
+    expect(readFileSync(join(s.plugin, "precious.txt"), "utf8")).toBe("external\n");
+    expect(leftovers(s)).toEqual([]);
+
+    // Update: target converted into a Git checkout during validation must not be overwritten.
+    rmSync(s.plugin, { recursive: true });
+    s.put(join(s.plugin, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+    const update = await run(s, { OMASTOIC_TEST_PLANT_GIT: "1" });
+    expect(update.code).toBe(1);
+    expect(update.stderr).toContain("Refusing to overwrite a linked/Git-managed plugin");
+    expect(existsSync(join(s.plugin, ".git/HEAD"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed validation on a first install leaves no target behind", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  try {
+    rmSync(s.plugin, { recursive: true });
+    const result = await run(s, { OMASTOIC_TEST_VALIDATE_FAIL: "1" });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Validation failed");
+    expect(existsSync(s.plugin)).toBe(false);
     expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });
