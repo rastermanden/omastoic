@@ -590,3 +590,96 @@ exec ${JSON.stringify(realRm)} "$@"
     expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });
+
+test.skipIf(unavailable.length > 0)("a second interrupt during the restore still puts the old install back", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  s.stub("mv", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-staging.*) kill -INT "$PPID"; echo "simulated swap failure" >&2; exit 1 ;;
+    */.omastoic-backup.*) if [[ -e "$arg" ]]; then kill -INT "$PPID" "$$"; sleep 0.2; fi ;;
+  esac
+done
+exec ${JSON.stringify(realMv)} "$@"
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(130);
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("an interrupt during the post-swap backup removal still removes the backup", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realRm = Bun.which("rm") ?? "/bin/rm";
+  s.stub("rm", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-backup.*)
+      if [[ ! -e "$HOME/rm-once" ]]; then
+        : > "$HOME/rm-once"; kill -INT "$PPID"; sleep 0.2; exit 1
+      fi ;;
+  esac
+done
+exec ${JSON.stringify(realRm)} "$@"
+`);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(130);
+    expect(existsSync(join(s.plugin, "old/keep.txt"))).toBe(false);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+for (const kind of ["staging", "backup"] as const) {
+  test.skipIf(unavailable.length > 0)(`a stale ${kind} that cannot be removed once is cleaned by the next run`, async () => {
+    const s = sandbox();
+    hostStubs(s);
+    const realRm = Bun.which("rm") ?? "/bin/rm";
+    const token = `dead-stale-${kind}`;
+    const dir = join(pluginHome(s), `.omastoic-${kind}.${token}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+    writeFileSync(join(pluginHome(s), `.omastoic-${kind}-owner.${token}`), `${s.plugin}\n`);
+    s.stub("rm", `
+for arg in "$@"; do
+  case "$arg" in */.omastoic-${kind}.${token}) echo "simulated stale removal failure" >&2; exit 1 ;; esac
+done
+exec ${JSON.stringify(realRm)} "$@"
+`);
+    try {
+      expect((await run(s)).code).toBe(0);
+      expect(existsSync(dir)).toBe(true);
+      expect(leftovers(s)).toContain(`.omastoic-${kind}-owner.${token}`);
+
+      rmSync(join(s.bin, "rm"));
+      expect((await run(s)).code).toBe(0);
+      expect(leftovers(s)).toEqual([]);
+    } finally { s.cleanup(); }
+  });
+}
+
+test.skipIf(unavailable.length > 0)("an interrupt between the swap rename and swapped=1 restores the old install", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  s.stub("mv", `
+src=""; for arg in "$@"; do case "$arg" in */.omastoic-staging.*) src=1 ;; esac; done
+${JSON.stringify(realMv)} "$@"; rc=$?
+[[ -n $src ]] && kill -INT "$PPID"
+exit $rc
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(130);
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
