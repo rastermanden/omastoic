@@ -1,9 +1,10 @@
 node_modules/
 .host/
 
-# `.agents/skills` is the canonical skills directory, committed and shared by
-# every coding agent. It stays out of the installed plugin via `.gitattributes`
-# export-ignore and `install.sh` --exclude, not via this ignore.
+# Agent skills live on the `agent-skills` branch so installs do not clone
+# them. `scripts/dev-skills.sh` copies them here.
+.agents/skills/
+.claude/
 
 # Commons sources are re-downloadable, so they stay out of the repo.
 # assets/local/ is deliberately NOT ignored: those images cannot be

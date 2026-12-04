@@ -1,17 +1,15 @@
 import { test, expect } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { root } from "./sandbox.ts";
 
-// The agent workflow lives in one place: `.agents/skills/`. Claude Code reads
-// `.claude/skills`, which is a real mirror of it (a symlink would fail the
-// Omarchy validator). The pointer files are thin. This test fails when the
-// canonical directory and its mirror drift, any symlink appears in the agent
-// trees, or a pointer file goes missing.
-
-const canonical = join(root, ".agents/skills");
-const mirror = join(root, ".claude/skills");
+// The skills live on the `agent-skills` branch, not on main, because
+// `omarchy plugin add` clones every tracked file. scripts/dev-skills.sh copies
+// them into git-ignored `.agents/skills` and `.claude/skills`. The pointer
+// files are thin. This test fails when a skill file is tracked, a symlink
+// appears in the agent trees, or a pointer file goes missing.
 
 function findSymlinks(target: string): string[] {
   const found: string[] = [];
@@ -30,32 +28,42 @@ function findSymlinks(target: string): string[] {
   return found;
 }
 
-test("the canonical skills directory holds the workflow skills", () => {
-  for (const skill of [
-    "projekt-workflow",
-    "issue-fra-observation",
-    "poteto-mode",
-    "blast-radius",
-    "interrogate",
-    "correct",
-    "unslop",
-    "typesafe-ai",
-  ]) {
-    expect(existsSync(join(canonical, skill, "SKILL.md"))).toBe(true);
+test("main tracks no skill files, so omarchy plugin add does not clone them", () => {
+  const tracked = spawnSync("git", ["ls-files", ".agents/skills", ".claude"], { cwd: root, encoding: "utf8" });
+  expect(tracked.status).toBe(0);
+  expect(tracked.stdout).toBe("");
+  for (const dir of [".agents", ".claude", ".cursor", ".gemini"]) {
+    if (existsSync(join(root, dir))) expect(findSymlinks(join(root, dir))).toEqual([]);
   }
 });
 
-test(".claude/skills is a real directory mirroring the canonical skills without symlinks", () => {
-  // Real directories with no symlinks at any depth: omarchy plugin validate
-  // refuses symlinks anywhere inside the plugin folder.
-  expect(lstatSync(canonical).isDirectory()).toBe(true);
-  expect(lstatSync(mirror).isDirectory()).toBe(true);
-  for (const dir of [".agents", ".claude", ".cursor", ".gemini"]) {
-    expect(findSymlinks(join(root, dir))).toEqual([]);
+test("scripts/dev-skills.sh copies the agent-skills branch into both skill directories", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omastoic-skills-"));
+  try {
+    const git = (cwd: string, ...args: string[]) =>
+      spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+    const remote = join(dir, "remote");
+    mkdirSync(join(remote, "skills/demo"), { recursive: true });
+    writeFileSync(join(remote, "skills/demo/SKILL.md"), "demo\n");
+    git(remote, "init", "-q", "-b", "agent-skills");
+    git(remote, "add", "-A");
+    expect(git(remote, "commit", "-qm", "skills").status).toBe(0);
+    const checkout = join(dir, "checkout");
+    mkdirSync(join(checkout, "scripts"), { recursive: true });
+    copyFileSync(join(root, "scripts/dev-skills.sh"), join(checkout, "scripts/dev-skills.sh"));
+    git(checkout, "init", "-q");
+    const run = spawnSync("bash", [join(checkout, "scripts/dev-skills.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, OMASTOIC_SKILLS_REMOTE: remote },
+    });
+    expect(run.status).toBe(0);
+    for (const target of [".agents/skills", ".claude/skills"]) {
+      expect(readFileSync(join(checkout, target, "demo/SKILL.md"), "utf8")).toBe("demo\n");
+      expect(lstatSync(join(checkout, target)).isSymbolicLink()).toBe(false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-  const result = spawnSync("diff", ["-r", "--no-dereference", canonical, mirror], { encoding: "utf8" });
-  expect(result.status).toBe(0);
-  expect(result.stdout).toBe("");
 });
 
 test("AGENTS.md names the workflow and VISION.md", () => {

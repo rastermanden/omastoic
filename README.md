@@ -316,7 +316,9 @@ exists. It does not call the bare name.
 Release preflight is
 [build-omarchy-plugins](https://github.com/tcballard/build-omarchy-plugins) at
 `edc72aa3b3762e20ca543df8b472ba1a3b7f52c7`, kept outside this checkout.
-`omarchy plugin add` clones every tracked file.
+`omarchy plugin add` clones every tracked file, so the agent skills are not
+tracked on `main`. `scripts/dev-skills.sh` copies them from the `agent-skills`
+branch for development.
 
 MIT license. Translations and portraits: [CREDITS.md](CREDITS.md).
 History: [CHANGELOG.md](CHANGELOG.md).
