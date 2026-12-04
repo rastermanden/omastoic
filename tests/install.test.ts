@@ -367,7 +367,7 @@ test.skipIf(unavailable.length > 0)("existing refusals still protect Git-managed
   } finally { s.cleanup(); }
 });
 
-test.skipIf(unavailable.length > 0)("a missing dependency copies nothing", async () => {
+test.skipIf(unavailable.length > 0)("a missing launcher copies nothing", async () => {
   const s = sandbox();
   const minimal = join(s.home, "minimal-bin");
   mkdirSync(minimal, { recursive: true });
@@ -378,7 +378,26 @@ test.skipIf(unavailable.length > 0)("a missing dependency copies nothing", async
   try {
     const result = await s.exec(["/bin/bash", script], { PATH: minimal });
     expect(result.code).toBe(1);
-    expect(result.stderr).toContain("is required; nothing was copied");
+    expect(result.stderr).toContain("omarchy-launch-screensaver is required; nothing was copied.");
+    expect(existsSync(pluginHome(s))).toBe(false);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a missing dependency copies nothing", async () => {
+  const s = sandbox();
+  const minimal = join(s.home, "minimal-bin");
+  mkdirSync(minimal, { recursive: true });
+  for (const name of ["readlink", "dirname"]) {
+    symlinkSync(Bun.which(name) ?? `/usr/bin/${name}`, join(minimal, name));
+  }
+  const launcher = join(minimal, "omarchy-launch-screensaver");
+  writeFileSync(launcher, "#!/bin/bash\nexit 0\n");
+  chmodSync(launcher, 0o755);
+  rmSync(pluginHome(s), { recursive: true });
+  try {
+    const result = await s.exec(["/bin/bash", script], { PATH: minimal });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("bun is required; nothing was copied.");
     expect(existsSync(pluginHome(s))).toBe(false);
   } finally { s.cleanup(); }
 });
@@ -443,6 +462,131 @@ done
 
     rmSync(join(s.bin, "mkdir"));
     expect((await run(s)).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a backup that cannot be removed after the swap does not undo the install", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realRm = Bun.which("rm") ?? "/bin/rm";
+  s.stub("rm", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-backup.*) echo "simulated backup removal failure" >&2; exit 1 ;;
+  esac
+done
+exec ${JSON.stringify(realRm)} "$@"
+`);
+  try {
+    const first = await run(s);
+    expect(first.code).toBe(0);
+    expect(existsSync(join(s.plugin, "old/keep.txt"))).toBe(false);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    const backups = leftovers(s).filter((name) => name.startsWith(".omastoic-backup."));
+    expect(backups).toHaveLength(1);
+    const token = backups[0].slice(".omastoic-backup.".length);
+    expect(leftovers(s)).toContain(`.omastoic-backup-owner.${token}`);
+
+    rmSync(join(s.bin, "rm"));
+    expect((await run(s)).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a staging copy that cannot be removed keeps its owner for the next run", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realRm = Bun.which("rm") ?? "/bin/rm";
+  failCopy(s);
+  s.stub("rm", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-staging.*) echo "simulated staging removal failure" >&2; exit 1 ;;
+  esac
+done
+exec ${JSON.stringify(realRm)} "$@"
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const first = await run(s);
+    expect(first.code).toBe(1);
+    expect(first.stderr).toContain("Copy failed");
+    expect(snapshot(s.plugin)).toEqual(before);
+    const staged = leftovers(s).filter((name) => name.startsWith(".omastoic-staging."));
+    expect(staged).toHaveLength(1);
+    const token = staged[0].slice(".omastoic-staging.".length);
+    expect(leftovers(s)).toContain(`.omastoic-staging-owner.${token}`);
+
+    rmSync(join(s.bin, "rm"));
+    rmSync(join(s.bin, "rsync"));
+    expect((await run(s)).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("an owner sidecar whose directory is gone is removed", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const owner = join(pluginHome(s), ".omastoic-staging-owner.dead-orphan");
+  writeFileSync(owner, `${s.plugin}\n`);
+  try {
+    expect((await run(s)).code).toBe(0);
+    expect(existsSync(owner)).toBe(false);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a symlinked config directory cannot hide a copy onto itself", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const link = join(s.home, "cfg-link");
+  symlinkSync(s.config, link);
+  try {
+    s.put(join(s.plugin, "install.sh"), readFileSync(script, "utf8"));
+    const self = await s.exec(["bash", join(s.plugin, "install.sh")], { XDG_CONFIG_HOME: link });
+    expect(self.code).toBe(1);
+    expect(self.stderr).toContain("copy onto itself");
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a SIGINT during the copy stops the run and leaves no leftovers", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  s.stub("rsync", `
+for last in "$@"; do :; done
+mkdir -p "$last"
+printf 'partial\\n' > "$last/partial.txt"
+kill -INT "$PPID"
+sleep 0.2
+exit 130
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const interrupted = await run(s);
+    expect(interrupted.code).toBe(130);
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("an interrupt after the swap leaves no staging owner behind", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realRm = Bun.which("rm") ?? "/bin/rm";
+  s.stub("rm", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-backup.*) kill -INT "$PPID" ;;
+  esac
+done
+exec ${JSON.stringify(realRm)} "$@"
+`);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(130);
+    expect(existsSync(join(s.plugin, "old/keep.txt"))).toBe(false);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
     expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });

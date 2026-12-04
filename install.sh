@@ -126,25 +126,31 @@ cleanup_stale() {
   shopt -u nullglob
 }
 
-# Runs on success and on every failure, including SIGINT and SIGTERM. Until the
-# swap completes, a backup means the previous install goes back unchanged.
+# Runs on success and on every failure, including SIGINT, SIGTERM and SIGHUP.
+# Until the swap completes, a backup means the previous install goes back
+# unchanged. Signals are ignored while cleanup runs, so a second Ctrl-C cannot
+# stop the restore half way.
 cleanup() {
   local status=$?
   set +e
-  trap - EXIT INT TERM
-  if [[ -n $staging ]]; then
-    remove_dir "$staging"
-    if [[ ! -e $staging && ! -L $staging ]]; then
-      rm -f -- "$staging_owner"
-    fi
-  fi
+  trap - EXIT
+  trap '' INT TERM HUP
   if [[ -n $backup && -e $backup ]]; then
     if [[ $swapped -eq 0 ]]; then
       remove_dir "$target"
       if ! mv -T -- "$backup" "$target"; then
         echo "Could not restore the previous install from $backup; leaving it in place." >&2
       fi
-    elif ! remove_dir "$backup"; then
+    fi
+  fi
+  if [[ -n $staging ]]; then
+    remove_dir "$staging"
+  fi
+  if [[ -n $staging_owner && ! -e $staging && ! -L $staging ]]; then
+    rm -f -- "$staging_owner"
+  fi
+  if [[ -n $backup && -e $backup && $swapped -eq 1 ]]; then
+    if ! remove_dir "$backup"; then
       echo "Could not remove the previous install backup: $backup" >&2
     fi
   fi
@@ -156,6 +162,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 cleanup_stale
 
