@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { root, sandbox } from "./sandbox.ts";
 import { PLUGIN_ID } from "../src/plugin-id.ts";
@@ -62,6 +62,19 @@ exit 0
   s.put(join(s.plugin, "old/keep.txt"), "old install\n");
 }
 
+// Write a partial file to whatever destination install.sh passed, then fail.
+// A script that copies straight into the live target now changes it, so the
+// byte-for-byte checks below fail instead of passing on an untouched target.
+function failCopy(s: Sandbox) {
+  s.stub("rsync", `
+for last in "$@"; do :; done
+mkdir -p "$last"
+printf 'partial\\n' > "$last/partial.txt"
+echo "simulated copy failure" >&2
+exit 1
+`);
+}
+
 function run(s: Sandbox, extra: Record<string, string> = {}) {
   return s.exec(["bash", script], extra);
 }
@@ -95,7 +108,7 @@ test.skipIf(unavailable.length > 0)("stages a sibling copy, validates it, then r
 test.skipIf(unavailable.length > 0)("a failed copy leaves the old install byte-for-byte intact", async () => {
   const s = sandbox();
   hostStubs(s);
-  s.stub("rsync", 'echo "simulated copy failure" >&2; exit 1');
+  failCopy(s);
   const before = snapshot(s.plugin);
   try {
     const result = await run(s);
@@ -200,6 +213,100 @@ test.skipIf(unavailable.length > 0)("leftovers from a killed run are cleaned up 
   } finally { s.cleanup(); }
 });
 
+test.skipIf(unavailable.length > 0)("a stale backup is restored when the target is missing", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const token = "dead-restore-1";
+  rmSync(s.plugin, { recursive: true });
+  const backup = join(pluginHome(s), `.omastoic-backup.${token}`);
+  s.put(join(backup, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+  s.put(join(backup, "old/keep.txt"), "only copy of the old install\n");
+  writeFileSync(join(pluginHome(s), `.omastoic-backup-owner.${token}`), `${s.plugin}\n`);
+  failCopy(s);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(readFileSync(join(s.plugin, "old/keep.txt"), "utf8")).toBe("only copy of the old install\n");
+    expect(existsSync(backup)).toBe(false);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a failed restore keeps the backup and a later run puts it back", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  s.stub("mv", `
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-staging.*) echo "simulated swap failure" >&2; exit 1 ;;
+    */.omastoic-backup.*) [[ -e "$arg" ]] && { echo "simulated restore failure" >&2; exit 1; } ;;
+  esac
+done
+exec ${JSON.stringify(realMv)} "$@"
+`);
+  const before = snapshot(s.plugin);
+  try {
+    const first = await run(s);
+    expect(first.code).toBe(1);
+    expect(existsSync(s.plugin)).toBe(false);
+    const backups = leftovers(s).filter((name) => name.startsWith(".omastoic-backup."));
+    expect(backups).toHaveLength(1);
+
+    rmSync(join(s.bin, "mv"));
+    failCopy(s);
+    const second = await run(s);
+    expect(second.code).toBe(1);
+    expect(snapshot(s.plugin)).toEqual(before);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("unowned hidden directories are left alone", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const foreignStage = join(pluginHome(s), ".omastoic-staging.foreign");
+  const foreignBackup = join(pluginHome(s), ".omastoic-backup.foreign");
+  const otherStage = join(pluginHome(s), ".omastoic-staging.other-target");
+  mkdirSync(foreignStage, { recursive: true });
+  mkdirSync(foreignBackup, { recursive: true });
+  mkdirSync(otherStage, { recursive: true });
+  writeFileSync(join(foreignStage, "keep.txt"), "not ours\n");
+  writeFileSync(join(foreignBackup, "keep.txt"), "not ours\n");
+  writeFileSync(join(otherStage, "keep.txt"), "not ours\n");
+  writeFileSync(join(pluginHome(s), ".omastoic-staging-owner.other-target"), `${join(s.home, "another-target")}\n`);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(0);
+    expect(readFileSync(join(foreignStage, "keep.txt"), "utf8")).toBe("not ours\n");
+    expect(readFileSync(join(foreignBackup, "keep.txt"), "utf8")).toBe("not ours\n");
+    expect(readFileSync(join(otherStage, "keep.txt"), "utf8")).toBe("not ours\n");
+    const own = leftovers(s).filter((name) => !name.includes("foreign") && !name.includes("other-target"));
+    expect(own).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a read-only directory in the old install does not block the update", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const readOnly = join(s.plugin, "ro-sub");
+  mkdirSync(readOnly, { recursive: true });
+  writeFileSync(join(readOnly, "file.txt"), "old\n");
+  chmodSync(readOnly, 0o555);
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(s.plugin, "manifest.json"))).toBe(true);
+    expect(leftovers(s)).toEqual([]);
+  } finally {
+    for (const entry of readdirSync(pluginHome(s))) {
+      const path = join(pluginHome(s), entry, "ro-sub");
+      if (existsSync(path)) chmodSync(path, 0o755);
+    }
+    s.cleanup();
+  }
+});
+
 test.skipIf(unavailable.length > 0)("a first install works and a failed first install leaves no target", async () => {
   const s = sandbox();
   hostStubs(s);
@@ -210,7 +317,7 @@ test.skipIf(unavailable.length > 0)("a first install works and a failed first in
     expect(leftovers(s)).toEqual([]);
 
     rmSync(s.plugin, { recursive: true });
-    s.stub("rsync", 'echo "simulated copy failure" >&2; exit 1');
+    failCopy(s);
     const failed = await run(s);
     expect(failed.code).toBe(1);
     expect(existsSync(s.plugin)).toBe(false);
@@ -239,5 +346,103 @@ test.skipIf(unavailable.length > 0)("existing refusals still protect linked and 
     expect(unrelated.stderr).toContain("Refusing to overwrite an unrelated directory");
     expect(readFileSync(join(s.plugin, "keep.txt"), "utf8")).toBe("private data\n");
     expect(readFileSync(join(s.plugin, "manifest.json"), "utf8")).toContain("someone.else");
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("existing refusals still protect Git-managed and self-copy targets", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  try {
+    s.put(join(s.plugin, ".git/HEAD"), "ref: refs/heads/main\n");
+    const git = await run(s);
+    expect(git.code).toBe(1);
+    expect(git.stderr).toContain("Refusing to overwrite a linked/Git-managed plugin");
+    expect(existsSync(join(s.plugin, ".git/HEAD"))).toBe(true);
+
+    rmSync(join(s.plugin, ".git"), { recursive: true });
+    s.put(join(s.plugin, "install.sh"), readFileSync(script, "utf8"));
+    const self = await s.exec(["bash", join(s.plugin, "install.sh")]);
+    expect(self.code).toBe(1);
+    expect(self.stderr).toContain("copy onto itself");
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a missing dependency copies nothing", async () => {
+  const s = sandbox();
+  const minimal = join(s.home, "minimal-bin");
+  mkdirSync(minimal, { recursive: true });
+  for (const name of ["readlink", "dirname"]) {
+    symlinkSync(Bun.which(name) ?? `/usr/bin/${name}`, join(minimal, name));
+  }
+  rmSync(pluginHome(s), { recursive: true });
+  try {
+    const result = await s.exec(["/bin/bash", script], { PATH: minimal });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("is required; nothing was copied");
+    expect(existsSync(pluginHome(s))).toBe(false);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a trailing slash cannot change the target identity", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const token = "dead-slash-1";
+  const stage = join(pluginHome(s), `.omastoic-staging.${token}`);
+  mkdirSync(stage, { recursive: true });
+  writeFileSync(join(stage, "partial.txt"), "partial\n");
+  writeFileSync(join(pluginHome(s), `.omastoic-staging-owner.${token}`), `${s.config}//omarchy/plugins/${PLUGIN_ID}\n`);
+  try {
+    expect((await run(s)).code).toBe(0);
+    expect(existsSync(stage)).toBe(false);
+    expect(leftovers(s)).toEqual([]);
+
+    s.put(join(s.plugin, "install.sh"), readFileSync(script, "utf8"));
+    const self = await s.exec(["bash", join(s.plugin, "install.sh")], { XDG_CONFIG_HOME: `${s.config}/` });
+    expect(self.code).toBe(1);
+    expect(self.stderr).toContain("copy onto itself");
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a stale backup that cannot be restored is kept", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const token = "dead-keep-1";
+  rmSync(s.plugin, { recursive: true });
+  const backup = join(pluginHome(s), `.omastoic-backup.${token}`);
+  const owner = join(pluginHome(s), `.omastoic-backup-owner.${token}`);
+  s.put(join(backup, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+  s.put(join(backup, "old/keep.txt"), "only copy of the old install\n");
+  writeFileSync(owner, `${s.plugin}\n`);
+  s.stub("mv", 'echo "simulated restore failure" >&2; exit 1');
+  try {
+    const result = await run(s);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Could not restore the previous install");
+    expect(existsSync(backup)).toBe(true);
+    expect(existsSync(owner)).toBe(true);
+    expect(existsSync(s.plugin)).toBe(false);
+  } finally { s.cleanup(); }
+});
+
+test.skipIf(unavailable.length > 0)("a kill right after creating the staging directory leaves nothing stranded", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMkdir = Bun.which("mkdir") ?? "/bin/mkdir";
+  s.stub("mkdir", `
+${JSON.stringify(realMkdir)} "$@"
+for arg in "$@"; do
+  case "$arg" in
+    */.omastoic-staging.*) kill -KILL "$PPID" ;;
+  esac
+done
+`);
+  try {
+    const killed = await run(s);
+    expect(killed.code).not.toBe(0);
+    expect(leftovers(s).some((name) => name.startsWith(".omastoic-staging."))).toBe(true);
+
+    rmSync(join(s.bin, "mkdir"));
+    expect((await run(s)).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });

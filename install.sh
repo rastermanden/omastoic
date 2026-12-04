@@ -9,7 +9,11 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 plugin_id="io.github.rastermanden.omastoic"
-plugin_home="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+while [[ $config_home == */ && $config_home != / ]]; do
+  config_home="${config_home%/}"
+done
+plugin_home="$config_home/omarchy/plugins"
 target="$plugin_home/$plugin_id"
 
 launcher=$(command -v omarchy-launch-screensaver || true)
@@ -30,6 +34,13 @@ fi
 for dependency in "${dependencies[@]}"; do
   command -v "$dependency" >/dev/null 2>&1 || { echo "$dependency is required; nothing was copied." >&2; exit 1; }
 done
+
+# Resolve the real plugin directory once, so a trailing slash or a symlinked
+# config directory cannot give the same target two different names.
+mkdir -p "$plugin_home"
+plugin_home="$(cd "$plugin_home" && pwd -P)"
+target="$plugin_home/$plugin_id"
+
 if [[ -L $target || -e $target/.git || $root == "$target" ]]; then
   echo "Refusing to overwrite a linked/Git-managed plugin or copy onto itself: $target" >&2
   exit 1
@@ -38,8 +49,6 @@ if [[ -e $target ]] && ! jq -e --arg id "$plugin_id" '.id == $id' "$target/manif
   echo "Refusing to overwrite an unrelated directory: $target" >&2
   exit 1
 fi
-
-mkdir -p "$plugin_home"
 
 staging=""
 staging_owner=""
@@ -51,6 +60,27 @@ new_token() {
   printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM"
 }
 
+remove_dir() {
+  local path=$1
+  [[ -e $path || -L $path ]] || return 0
+  rm -rf -- "$path" 2>/dev/null && return 0
+  # A read-only directory inside an old install can block rm. It is ours, so
+  # make it writable and try once more.
+  chmod -R u+w -- "$path" 2>/dev/null || true
+  rm -rf -- "$path"
+}
+
+# Older runs may have written the target with a trailing or doubled slash.
+# Canonicalize the sidecar value before trusting it.
+owner_matches() {
+  local owner=$1 value
+  [[ -f $owner ]] || return 1
+  value="$(cat "$owner")"
+  [[ $value == "$target" ]] && return 0
+  value="$(readlink -f -- "$value" 2>/dev/null || true)"
+  [[ -n $value && $value == "$target" ]]
+}
+
 # Directories left by an earlier run that was killed before its trap could
 # run. A directory is ours only when its sidecar names this exact target.
 cleanup_stale() {
@@ -60,25 +90,34 @@ cleanup_stale() {
     [[ -d $dir ]] || continue
     token="${dir##*.}"
     owner="$plugin_home/.omastoic-staging-owner.$token"
-    [[ -f $owner ]] && [[ "$(cat "$owner")" == "$target" ]] || continue
-    rm -rf -- "$dir"
-    rm -f -- "$owner"
+    owner_matches "$owner" || continue
+    if remove_dir "$dir"; then
+      rm -f -- "$owner"
+    else
+      echo "Could not remove stale staging directory: $dir" >&2
+    fi
   done
   for dir in "$plugin_home"/.omastoic-backup.*; do
     [[ -d $dir ]] || continue
     token="${dir##*.}"
     owner="$plugin_home/.omastoic-backup-owner.$token"
-    [[ -f $owner ]] && [[ "$(cat "$owner")" == "$target" ]] || continue
+    owner_matches "$owner" || continue
     if [[ ! -e $target ]]; then
-      mv -T -- "$dir" "$target" || rm -rf -- "$dir"
+      if ! mv -T -- "$dir" "$target"; then
+        echo "Could not restore the previous install from $dir; leaving it in place." >&2
+        shopt -u nullglob
+        exit 1
+      fi
+      rm -f -- "$owner"
+    elif remove_dir "$dir"; then
+      rm -f -- "$owner"
     else
-      rm -rf -- "$dir"
+      echo "Could not remove stale backup: $dir" >&2
     fi
-    rm -f -- "$owner"
   done
   for owner in "$plugin_home"/.omastoic-staging-owner.* "$plugin_home"/.omastoic-backup-owner.*; do
     [[ -f $owner ]] || continue
-    [[ "$(cat "$owner")" == "$target" ]] || continue
+    owner_matches "$owner" || continue
     token="${owner##*.}"
     if [[ ! -e "$plugin_home/.omastoic-staging.$token" && ! -e "$plugin_home/.omastoic-backup.$token" ]]; then
       rm -f -- "$owner"
@@ -93,21 +132,23 @@ cleanup() {
   local status=$?
   set +e
   trap - EXIT INT TERM
-  if [[ -n $staging && -e $staging ]]; then
-    rm -rf -- "$staging"
-  fi
-  if [[ -n $staging_owner ]]; then
-    rm -f -- "$staging_owner"
+  if [[ -n $staging ]]; then
+    remove_dir "$staging"
+    if [[ ! -e $staging && ! -L $staging ]]; then
+      rm -f -- "$staging_owner"
+    fi
   fi
   if [[ -n $backup && -e $backup ]]; then
     if [[ $swapped -eq 0 ]]; then
-      rm -rf -- "$target"
-      mv -T -- "$backup" "$target"
-    else
-      rm -rf -- "$backup"
+      remove_dir "$target"
+      if ! mv -T -- "$backup" "$target"; then
+        echo "Could not restore the previous install from $backup; leaving it in place." >&2
+      fi
+    elif ! remove_dir "$backup"; then
+      echo "Could not remove the previous install backup: $backup" >&2
     fi
   fi
-  if [[ -n $backup_owner ]]; then
+  if [[ -n $backup_owner && ! -e $backup && ! -L $backup ]]; then
     rm -f -- "$backup_owner"
   fi
   exit "$status"
@@ -123,8 +164,8 @@ while [[ -e $staging || -e "$plugin_home/.omastoic-staging-owner.${staging##*.}"
   staging="$plugin_home/.omastoic-staging.$(new_token)"
 done
 staging_owner="$plugin_home/.omastoic-staging-owner.${staging##*.}"
-mkdir "$staging"
 printf '%s\n' "$target" > "$staging_owner"
+mkdir "$staging"
 
 if ! rsync -a \
   --exclude node_modules --exclude .git --exclude .agents --exclude .claude --exclude .cursor \
@@ -157,17 +198,24 @@ if [[ -e $target ]]; then
 fi
 
 if ! mv -T -- "$staging" "$target"; then
-  echo "Could not swap the new install into place; restoring the previous install." >&2
+  if [[ -n $backup ]]; then
+    echo "Could not swap the new install into place; restoring the previous install." >&2
+  else
+    echo "Could not swap the new install into place; nothing was installed." >&2
+  fi
   exit 1
 fi
 swapped=1
 staging=""
 
 if [[ -n $backup ]]; then
-  rm -rf -- "$backup"
-  rm -f -- "$backup_owner"
-  backup=""
-  backup_owner=""
+  if remove_dir "$backup"; then
+    rm -f -- "$backup_owner"
+    backup=""
+    backup_owner=""
+  else
+    echo "Could not remove the previous install backup; it stays for the next run: $backup" >&2
+  fi
 fi
 rm -f -- "$staging_owner"
 staging_owner=""
