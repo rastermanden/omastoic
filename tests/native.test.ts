@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { root, sandbox } from "./sandbox.ts";
 
@@ -141,7 +141,7 @@ test("native daemon keeps the showing quote and writes the next one after the sc
   try {
     expect((await s.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
     const prepared = readFileSync(branding, "utf8");
-    daemon = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "daemon"], { cwd: root, env: s.env, stdout: "ignore", stderr: "pipe" });
+    daemon = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "daemon"], { cwd: root, env: { ...s.env, OMASTOIC_POLL_MS: "100" }, stdout: "ignore", stderr: "pipe" });
     await until(() => readFileSync(branding, "utf8") !== prepared);
     const showing = readFileSync(branding, "utf8");
     saver = Bun.spawn(["bash", "-c", "exec -a /usr/lib/omarchy-screensaver/omarchy-screensaver sleep 30"], {
@@ -155,6 +155,29 @@ test("native daemon keeps the showing quote and writes the next one after the sc
     await until(() => readFileSync(branding, "utf8") !== showing);
   } finally {
     saver?.kill();
+    daemon?.kill();
+    s.cleanup();
+  }
+});
+
+test("native daemon polls without spawning the toggle check while the toggle is on, and exits when it goes off", async () => {
+  const s = sandbox();
+  nativeLauncher(s, "exit 0");
+  const calls = () => (existsSync(join(s.home, "toggle-enabled.calls")) ? readFileSync(join(s.home, "toggle-enabled.calls"), "utf8").split("\n").filter(Boolean).length : 0);
+  let daemon: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    expect((await s.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
+    daemon = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "daemon"], { cwd: root, env: { ...s.env, OMASTOIC_POLL_MS: "50" }, stdout: "ignore", stderr: "pipe" });
+    await Bun.sleep(300);
+    const afterStart = calls();
+    await Bun.sleep(1000);
+    // ~20 polls ran; the old loop would have spawned the check on each.
+    expect(calls()).toBe(afterStart);
+    rmSync(s.toggle);
+    const exited = await Promise.race([daemon.exited, Bun.sleep(3000).then(() => "alive")]);
+    expect(exited).toBe(0);
+    expect(calls()).toBeGreaterThan(afterStart);
+  } finally {
     daemon?.kill();
     s.cleanup();
   }

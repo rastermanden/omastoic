@@ -41,8 +41,8 @@ if [[ " $* " == *" disable "* ]]; then rm -f "$HOME/$unit.enabled"; fi
 if [[ " $* " == *" enable "* ]]; then touch "$HOME/$unit.enabled"; fi
 if [[ " $* " == *" --now "* && " $* " == *" enable "* || " $* " == *" restart "* || " $* " == *" start "* ]]; then touch "$HOME/$unit.active"; fi
 exit 0`);
-  stub("omarchy-toggle-enabled", '[[ -f "$HOME/toggle" ]]');
-  stub("omarchy-toggle", 'if [[ $2 == on ]]; then touch "$HOME/toggle"; else rm -f "$HOME/toggle"; fi');
+  stub("omarchy-toggle-enabled", 'echo x >> "$HOME/toggle-enabled.calls"; [[ -f "$HOME/.local/state/omarchy/toggles/$1" ]]');
+  stub("omarchy-toggle", 'f="$HOME/.local/state/omarchy/toggles/$1"; if [[ $2 == on ]]; then mkdir -p "${f%/*}"; touch "$f"; else rm -f "$f"; fi');
   stub("omarchy", 'if [[ ${1:-} == plugin && ${2:-} == remove ]]; then rm -rf "$XDG_CONFIG_HOME/omarchy/plugins/$3"; fi');
   stub("omarchy-shell", 'echo ok');
   stub("omarchy-notification-send", "exit 0");
@@ -56,7 +56,8 @@ exit 0`);
     const [stdout, stderr, code] = await Promise.all([new Response(process.stdout).text(), new Response(process.stderr).text(), process.exited]);
     return { stdout, stderr, code };
   };
-  return { home, config, state, data, bin, plugin, env, put, stub,
+  const toggle = join(home, ".local/state/omarchy/toggles/omastoic");
+  return { toggle, home, config, state, data, bin, plugin, env, put, stub,
     cli: (args: string[], extra: Record<string, string> = {}) => exec([process.execPath, join(root, "src/cli.ts"), ...args], extra),
     prune: (extra: Record<string, string> = {}) => exec(["bash", join(root, "scripts/prune.sh")], extra),
     log: () => { try { return readFileSync(join(home, "systemctl.log"), "utf8"); } catch { return ""; } },

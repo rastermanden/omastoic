@@ -15,7 +15,7 @@ test("Restore Default hands back the slot while idle; Stoics can be enabled agai
     expect((await s.exec(["bash", join(host, "bin/omarchy-branding-screensaver"), "reset"])).code).toBe(0);
     expect((await s.prune()).code).toBe(0);
     expect(readFileSync(branding, "utf8")).toBe("OMARCHY DEFAULT LOGO\n");
-    expect(existsSync(join(s.home, "toggle"))).toBe(false);
+    expect(existsSync(s.toggle)).toBe(false);
     expect(existsSync(join(s.home, "omastoic.service.enabled"))).toBe(false);
     expect(existsSync(join(s.home, "omastoic.service.active"))).toBe(false);
     expect((await s.cli(["on"])).code).toBe(0);
@@ -55,12 +55,12 @@ for (const command of ["on", "toggle", "preview"]) {
       const failed = await s.cli([command]);
       expect(failed.code).toBe(1);
       expect(failed.stderr).toContain("too long");
-      expect(existsSync(join(s.home, "toggle"))).toBe(false);
+      expect(existsSync(s.toggle)).toBe(false);
       expect(existsSync(join(s.home, "omastoic.service.active"))).toBe(false);
       expect(readFileSync(branding, "utf8")).toBe("my selected art\n");
       s.put(custom, "custom\tSource 1\tA thought.\r\n");
       expect((await s.cli(["on"])).code).toBe(0);
-      expect(existsSync(join(s.home, "toggle"))).toBe(true);
+      expect(existsSync(s.toggle)).toBe(true);
       expect(existsSync(join(s.home, "omastoic.service.active"))).toBe(true);
       expect((await s.cli(["off"])).code).toBe(0);
       expect(readFileSync(branding, "utf8")).toBe("my selected art\n");
@@ -77,7 +77,7 @@ test("failed activation preserves an already enabled selection and owned canvas"
     const canvas = readFileSync(branding, "utf8");
     const written = readFileSync(join(s.state, "written.sha"), "utf8");
     expect((await s.cli(["on"], { SYSTEMCTL_FAIL: "enable --now omastoic.service" })).code).toBe(1);
-    expect(existsSync(join(s.home, "toggle"))).toBe(true);
+    expect(existsSync(s.toggle)).toBe(true);
     expect(readFileSync(branding, "utf8")).toBe(canvas);
     expect(readFileSync(join(s.state, "written.sha"), "utf8")).toBe(written);
     expect((await s.cli(["off"])).code).toBe(0);
@@ -213,14 +213,14 @@ test("a foreign write makes next stand aside without clobbering the file or back
   s.put(branding, "original foreign art\n");
   try {
     expect((await s.cli(["on"])).code).toBe(0);
-    expect(existsSync(join(s.home, "toggle"))).toBe(true);
+    expect(existsSync(s.toggle)).toBe(true);
     expect(readFileSync(backup, "utf8")).toBe("original foreign art\n");
 
     s.put(branding, "newer user art\n");
     const result = await s.cli(["next"]);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("standing aside");
-    expect(existsSync(join(s.home, "toggle"))).toBe(false);
+    expect(existsSync(s.toggle)).toBe(false);
     expect(readFileSync(branding, "utf8")).toBe("newer user art\n");
     expect(readFileSync(backup, "utf8")).toBe("original foreign art\n");
   } finally { s.cleanup(); }
