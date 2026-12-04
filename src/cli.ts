@@ -24,7 +24,7 @@ import { dirname, join } from "node:path";
 import { AUTHOR_SLUG, cellWidth, compose, indexBundled, indexCustom, loadArt, normalizeAuthorDates, parseAuthors, parseQuotes, pick, canonicalQuoteId, truncateCells, wrap, type Author, type BundledQuote, type Quote } from "./canvas.ts";
 import { headerPortraitLayout, padPortrait, panelPreviewPortrait, PORTRAIT_COLS, PORTRAIT_ROWS, portraitDownscale, previewPortraitLayout, transcodePortrait } from "./portrait.ts";
 import { pickPortraitImage, PORTRAIT_PICKER_EXIT } from "./file-picker.ts";
-import { screensaverIsRunning, screensaverSize, screensaverWindowEvents, waitForLiveGrid } from "./hyprland.ts";
+import { screensaverIsRunning, screensaverWatcher, screensaverSize, screensaverWindowEvents, waitForLiveGrid } from "./hyprland.ts";
 import {
   CALM_EFFECTS,
   explainLauncherFailure,
@@ -376,6 +376,14 @@ const enabled = () =>
   Bun.which("omarchy-toggle-enabled")
     ? quiet(["omarchy-toggle-enabled", TOGGLE]).exitCode === 0
     : false;
+
+/**
+ * Omarchy keeps a toggle as a flag file, which is all omarchy-toggle-enabled
+ * checks. A present file answers without a process; a missing one still asks
+ * the command, so a changed Omarchy layout costs speed, never correctness.
+ */
+const toggleFlag = (): string => join(process.env.HOME ?? "", ".local/state/omarchy/toggles", TOGGLE);
+const enabledCheap = (): boolean => existsSync(toggleFlag()) || enabled();
 
 const setEnabled = (on: boolean) => {
   if (quiet(["omarchy-toggle", TOGGLE, on ? "on" : "off"]).exitCode !== 0) throw new Error("could not change Omarchy's omastoic toggle");
@@ -840,21 +848,44 @@ async function rotate(onStop?: () => void): Promise<boolean> {
  * visible. Watch for it to leave, then write the quote the next start will
  * read. A quote written while it was up (`omastoic next`) is kept.
  */
+/** Slower than the old 400 ms: the saver outlasts a poll, and the rotation only has to land before the next start. */
+const NATIVE_POLL_MS = Number(process.env.OMASTOIC_POLL_MS) > 0 ? Number(process.env.OMASTOIC_POLL_MS) : 2000;
+
 async function daemonNative(): Promise<number> {
   if (!enabled()) {
     console.log("omastoic: parked (omastoic toggle to bring the Stoics back)");
     return 0;
   }
 
-  let running = screensaverIsRunning();
+  const sawScreensaver = screensaverWatcher();
+  let running = sawScreensaver();
   let shown: string | null = running ? await brandingDigest() : null;
   if (!running && !(await rotate())) return 0;
 
+  // Re-hashing the slot is only needed when its file changed since we last
+  // found it ours; size and mtime stand in for a change.
+  let verified: string | null = null;
+  const slotStamp = (): string | null => {
+    try {
+      const st = lstatSync(BRANDING);
+      return `${st.size}:${st.mtimeMs}:${st.ino}`;
+    } catch {
+      return null;
+    }
+  };
+  const stillOwnsBranding = (): boolean => {
+    const stamp = slotStamp();
+    if (stamp !== null && stamp === verified) return true;
+    const owns = ownsBranding();
+    verified = owns ? stamp : null;
+    return owns;
+  };
+
   while (true) {
-    await Bun.sleep(400);
-    if (!enabled()) return 0;
-    const now = screensaverIsRunning();
-    if (!now && !ownsBranding()) {
+    await Bun.sleep(NATIVE_POLL_MS);
+    if (!enabledCheap()) return 0;
+    const now = sawScreensaver();
+    if (!now && !stillOwnsBranding()) {
       standAside();
       return 0;
     }
@@ -865,6 +896,7 @@ async function daemonNative(): Promise<number> {
       // digest is either `next` or someone else's art; the idle check stands
       // aside when we no longer own it.
       if ((current === null || current === shown) && !(await rotate())) return 0;
+      verified = null;
       shown = null;
     }
     running = now;

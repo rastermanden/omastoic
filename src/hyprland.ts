@@ -212,6 +212,23 @@ export function screensaverIsRunning(): boolean {
   return pidsWhere(isScreensaverArgv).length > 0;
 }
 
+/**
+ * A poller that watches for the saver keeps the pid it last saw. While that
+ * process lives, one /proc read answers; only a miss pays for the full scan.
+ */
+export function screensaverWatcher(): () => boolean {
+  let pid: number | null = null;
+  return () => {
+    if (pid !== null) {
+      const argv = procArgv(pid);
+      if (argv && isScreensaverArgv(argv)) return true;
+      pid = null;
+    }
+    pid = pidsWhere(isScreensaverArgv)[0] ?? null;
+    return pid !== null;
+  };
+}
+
 export function isTtfxArgv(argv: string[]): boolean {
   return (argv[0]?.split("/").pop() ?? "") === "ttfx";
 }
