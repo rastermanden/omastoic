@@ -112,6 +112,9 @@ const USER_AUTHORS_FILE = join(USER_CONFIG, "authors.tsv");
 const USER_ART_DIR = join(USER_CONFIG, "art");
 const owned = new OwnedFiles(STATE);
 const DISPLACED = join(STATE, "displaced.kind");
+// Set when a failed setup switched the Stoics off, so the next healthy setup
+// switches them back on. `off` clears it: an explicit stand-down wins.
+const PENDING_REENABLE = join(STATE, "pending-reenable");
 const PANEL_SIZE_FILE = join(STATE, "panel-size.json");
 const PENDING_RELOAD = join(STATE, "pending-daemon-reload");
 const PENDING_PRUNE_RESTART = join(STATE, "pending-prune-restart");
@@ -489,6 +492,7 @@ async function on(): Promise<number> {
 }
 
 async function off(): Promise<number> {
+  rmSync(PENDING_REENABLE, { force: true });
   setEnabled(false);
   await stopDaemon();
   await restoreSlot();
@@ -671,6 +675,7 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
   checkLauncher();
   withBlock(await Bun.file(MENU).text().catch(() => "{\n}\n"));
   for (const [id, path, body, legacy] of artifacts) owned.check(id, path, body, legacy);
+  const wasEnabled = enabled();
   try {
     linkLauncher();
     let unitFilesChanged = false;
@@ -701,9 +706,11 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
       else if (!pruneActive) await checkedSystemctl(["start", "omastoic-prune.path"]);
     }
     rmSync(PENDING_PRUNE_RESTART, { force: true });
-    if (opts.onFirst && first) {
+    const reenable = existsSync(PENDING_REENABLE) && !enabled();
+    if ((opts.onFirst && first) || reenable) {
       const code = await on();
       if (code) throw new Error("could not activate the Stoics");
+      rmSync(PENDING_REENABLE, { force: true });
     } else if (enabled()) {
       const needsRestart = previous !== marker || unitChanged;
       const active = isUnitActive("omastoic.service");
@@ -720,6 +727,7 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
     await runSystemctl(["disable", "--now", "omastoic-prune.path"]);
     if (existsSync(WRITTEN) && ownsBranding()) await restoreSlot();
     setEnabled(false);
+    if (wasEnabled) atomicWrite(PENDING_REENABLE, "1\n");
     throw error;
   }
   if ((await installedBackend()) === "native") say("→ a new quote each time the screensaver starts");
