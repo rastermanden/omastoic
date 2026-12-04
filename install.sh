@@ -107,12 +107,14 @@ cleanup_stale() {
     owner="$plugin_home/.omastoic-backup-owner.$token"
     owner_matches "$owner" || continue
     if [[ ! -e $target ]]; then
+      # Set this before the rename, so a signal between the rename and the
+      # next line cannot make cleanup delete the install just restored.
+      target_before=1
       if ! mv -T -- "$dir" "$target"; then
         echo "Could not restore the previous install from $dir; leaving it in place." >&2
         shopt -u nullglob
         exit 1
       fi
-      target_before=1
       rm -f -- "$owner"
     elif remove_dir "$dir"; then
       rm -f -- "$owner"

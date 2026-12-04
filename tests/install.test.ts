@@ -702,3 +702,36 @@ exit $rc
     expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });
+
+test.skipIf(unavailable.length > 0)("an interrupt right after a stale backup restore keeps the restored install", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  const token = "dead-restore-term";
+  rmSync(s.plugin, { recursive: true });
+  const backup = join(pluginHome(s), `.omastoic-backup.${token}`);
+  const owner = join(pluginHome(s), `.omastoic-backup-owner.${token}`);
+  s.put(join(backup, "manifest.json"), JSON.stringify({ id: PLUGIN_ID }));
+  s.put(join(backup, "old/keep.txt"), "only copy of the old install\n");
+  writeFileSync(owner, `${s.plugin}\n`);
+  s.stub("mv", `
+src=""
+previous=""
+for arg in "$@"; do
+  if [[ $previous == "--" ]]; then src="$arg"; fi
+  previous="$arg"
+done
+${JSON.stringify(realMv)} "$@"; rc=$?
+case "$src" in */.omastoic-backup.*) kill -TERM "$PPID" ;; esac
+exit $rc
+`);
+  try {
+    const first = await run(s);
+    expect(first.code).toBe(143);
+    expect(readFileSync(join(s.plugin, "old/keep.txt"), "utf8")).toBe("only copy of the old install\n");
+
+    rmSync(join(s.bin, "mv"));
+    expect((await run(s)).code).toBe(0);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
