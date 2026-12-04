@@ -55,6 +55,10 @@ staging_owner=""
 backup=""
 backup_owner=""
 swapped=0
+target_before=0
+if [[ -e $target ]]; then
+  target_before=1
+fi
 
 new_token() {
   printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM"
@@ -108,6 +112,7 @@ cleanup_stale() {
         shopt -u nullglob
         exit 1
       fi
+      target_before=1
       rm -f -- "$owner"
     elif remove_dir "$dir"; then
       rm -f -- "$owner"
@@ -135,12 +140,16 @@ cleanup() {
   set +e
   trap - EXIT
   trap '' INT TERM HUP
-  if [[ -n $backup && -e $backup ]]; then
-    if [[ $swapped -eq 0 ]]; then
+  if [[ $swapped -eq 0 ]]; then
+    if [[ -n $backup && -e $backup ]]; then
       remove_dir "$target"
       if ! mv -T -- "$backup" "$target"; then
         echo "Could not restore the previous install from $backup; leaving it in place." >&2
       fi
+    elif [[ $target_before -eq 0 ]]; then
+      # A first install that was renamed into place but not marked swapped.
+      # A failed run must leave no target behind.
+      remove_dir "$target"
     fi
   fi
   if [[ -n $staging ]]; then

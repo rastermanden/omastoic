@@ -683,3 +683,22 @@ exit $rc
     expect(leftovers(s)).toEqual([]);
   } finally { s.cleanup(); }
 });
+
+test.skipIf(unavailable.length > 0)("an interrupt between the swap rename and swapped=1 leaves no target on a first install", async () => {
+  const s = sandbox();
+  hostStubs(s);
+  const realMv = Bun.which("mv") ?? "/bin/mv";
+  s.stub("mv", `
+src=""; for arg in "$@"; do case "$arg" in */.omastoic-staging.*) src=1 ;; esac; done
+${JSON.stringify(realMv)} "$@"; rc=$?
+[[ -n $src ]] && kill -INT "$PPID"
+exit $rc
+`);
+  try {
+    rmSync(s.plugin, { recursive: true });
+    const result = await run(s);
+    expect(result.code).toBe(130);
+    expect(existsSync(s.plugin)).toBe(false);
+    expect(leftovers(s)).toEqual([]);
+  } finally { s.cleanup(); }
+});
