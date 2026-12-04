@@ -934,11 +934,14 @@ const CONFIG_FLAGS = new Set([...CONFIG_VALUE_FLAGS, ...CONFIG_BOOL_FLAGS]);
 type ParsedConfigFlags = {
   values: Map<string, Array<string | undefined>>;
   bools: Set<string>;
+  /** Arguments that are neither a known flag nor the value of one. */
+  unknown: string[];
 };
 
 function parseConfigFlags(rest: string[]): ParsedConfigFlags {
   const values = new Map<string, Array<string | undefined>>();
   const bools = new Set<string>();
+  const unknown: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
     if (CONFIG_BOOL_FLAGS.has(arg)) {
@@ -952,9 +955,11 @@ function parseConfigFlags(rest: string[]): ParsedConfigFlags {
       list.push(hasValue ? next : undefined);
       values.set(arg, list);
       if (hasValue) i += 1;
+      continue;
     }
+    unknown.push(arg);
   }
-  return { values, bools };
+  return { values, bools, unknown };
 }
 
 async function pickAuthorList(roster: Map<string, { name: string }>, selected: string[], io: ConfigIo): Promise<string[] | undefined> {
@@ -1947,6 +1952,12 @@ async function validateQuoteFlagsForReplace(
 
 async function configure(rest: string[]): Promise<number> {
   const parsedFlags = parseConfigFlags(rest);
+  if (parsedFlags.unknown.length > 0) {
+    const first = parsedFlags.unknown[0]!;
+    console.error(first.startsWith("-") ? `omastoic: unknown option ${first}` : `omastoic: unexpected argument ${first}`);
+    console.error("omastoic: run `omastoic help config` for the options");
+    return 1;
+  }
   const singleFlag = (name: string): { present: boolean; value?: string } => {
     const list = parsedFlags.values.get(`--${name}`);
     return list ? { present: true, value: list[0] } : { present: false };

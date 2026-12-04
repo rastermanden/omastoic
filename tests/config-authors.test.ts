@@ -148,3 +148,19 @@ test("config picker stays within 40/60/80/120 columns in a real pty and redraws 
     }
   } finally { s.cleanup(); }
 }, 30000);
+
+// OMAS-2 finding 4: a misspelled flag or a second word after --authors used to be ignored with exit 0.
+test("config rejects unknown flags and stray words and saves nothing", async () => {
+  const s = sandbox();
+  try {
+    const typo = await s.cli(["config", "--intervall", "30"]);
+    expect(typo.code).toBe(1);
+    expect(typo.stderr).toContain("unknown option --intervall");
+    const stray = await s.cli(["config", "--authors", "marcus", "seneca"]);
+    expect(stray.code).toBe(1);
+    expect(stray.stderr).toContain("unexpected argument seneca");
+    expect(existsSync(join(s.config, "omastoic/config.json"))).toBe(false);
+    const ok = await s.cli(["config", "--authors", "marcus,seneca", "--interval", "30"]);
+    expect(ok.code).toBe(0);
+  } finally { s.cleanup(); }
+}, 30000);
