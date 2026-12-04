@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sandbox } from "./sandbox.ts";
 
@@ -68,7 +68,7 @@ test("turning off does not restore over a screensaver change made while the back
     const kept = readFileSync(backup, "utf8");
     const canvas = readFileSync(branding, "utf8");
     const result = await s.cli(["off"], {
-      OMASTOIC_BEFORE_BRANDING_REPLACE: `printf '%s' 'newer art from Omarchy\n' > ${JSON.stringify(branding)}`,
+      OMASTOIC_BEFORE_BRANDING_REPLACE: hookScript(s.config, branding),
     });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("leaving it in place");
@@ -90,7 +90,7 @@ test("cleanup does not restore over a screensaver change made while the backup i
     const canvas = readFileSync(branding, "utf8");
     s.put(join(s.config, "omarchy/shell.json"), '{"plugins":[]}');
     const result = await s.prune({
-      OMASTOIC_BEFORE_BRANDING_REPLACE: `printf '%s' 'newer art from Omarchy\n' > ${JSON.stringify(branding)}`,
+      OMASTOIC_BEFORE_BRANDING_REPLACE: hookScript(s.config, branding),
     });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("leaving it in place");
@@ -149,3 +149,10 @@ test("setup and cleanup keep branding and menu symlinks and write the target", a
     expect(lstatSync(branding).isSymbolicLink()).toBe(true);
   } finally { s.cleanup(); }
 });
+
+/** The hook is run as a program, not a shell string: write a script that swaps in newer art. */
+function hookScript(dir: string, branding: string): string {
+  const path = join(dir, "swap-branding.sh");
+  writeFileSync(path, `#!/bin/sh\nprintf '%s' 'newer art from Omarchy\n' > '${branding}'\n`, { mode: 0o755 });
+  return path;
+}
