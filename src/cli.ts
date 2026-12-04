@@ -2317,37 +2317,24 @@ async function configure(rest: string[]): Promise<number> {
     pendingRemoveAuthorSlug = checkedSlug.slug;
   }
 
-  return locked(STATE, async () => {
-    let roster = await authors();
-    let slugs = [...roster.keys()];
+  // The picker waits on a person, so it runs on an unlocked snapshot and
+  // only its answers are applied under the transaction lock below.
+  let pickedInteractive: { authors: string[]; quotes: NonNullable<Settings["quotes"]>; interval: number; quoteLines: string[] | null; quoteFailure: number | null } | null = null;
+  if (interactive) {
+    const roster = await authors();
+    const slugs = [...roster.keys()];
     const bundled = await bundledBook();
-    let customBook = await indexedCustom();
-    let catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+    const customBook = await indexedCustom();
     let current: Settings;
     try { current = await loadSettings(); }
     catch (error) {
       console.error(`omastoic: ${(error as Error).message}`);
       return 1;
     }
-    const mayMutate =
-      interactive ||
-      authorsFlag != null ||
-      intervalFlag != null ||
-      quoteFlags.length > 0 ||
-      addFlags.length > 0 ||
-      preparedAuthor != null ||
-      preparedReplace != null ||
-      pendingRemoveAuthorSlug != null;
-    const beforeRotation = mayMutate ? await daemonRotationDigest(bundled) : null;
-
-    let next: Settings = { ...current };
+    const next: Settings = { ...current };
     let quoteLines: string[] | null = null;
     let quoteFailure: number | null = null;
-    let authorChanged = false;
-    let selectionTouched = false;
-    let replaceRollback: (() => void) | null = null;
-
-    if (interactive) {
+    {
       const io: ConfigIo = configIo(plain);
       try {
         const picked = await pickAuthorList(roster, current.authors ?? [], io);
@@ -2382,6 +2369,46 @@ async function configure(rest: string[]): Promise<number> {
       } finally {
         io.source.close();
       }
+    }
+    pickedInteractive = { authors: next.authors!, quotes: next.quotes!, interval: next.interval!, quoteLines, quoteFailure };
+  }
+
+  return locked(STATE, async () => {
+    let roster = await authors();
+    let slugs = [...roster.keys()];
+    const bundled = await bundledBook();
+    let customBook = await indexedCustom();
+    let catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+    let current: Settings;
+    try { current = await loadSettings(); }
+    catch (error) {
+      console.error(`omastoic: ${(error as Error).message}`);
+      return 1;
+    }
+    const mayMutate =
+      interactive ||
+      authorsFlag != null ||
+      intervalFlag != null ||
+      quoteFlags.length > 0 ||
+      addFlags.length > 0 ||
+      preparedAuthor != null ||
+      preparedReplace != null ||
+      pendingRemoveAuthorSlug != null;
+    const beforeRotation = mayMutate ? await daemonRotationDigest(bundled) : null;
+
+    let next: Settings = { ...current };
+    let quoteLines: string[] | null = null;
+    let quoteFailure: number | null = null;
+    let authorChanged = false;
+    let selectionTouched = false;
+    let replaceRollback: (() => void) | null = null;
+
+    if (interactive) {
+      next.authors = pickedInteractive!.authors;
+      next.quotes = pickedInteractive!.quotes;
+      next.interval = pickedInteractive!.interval;
+      quoteLines = pickedInteractive!.quoteLines;
+      quoteFailure = pickedInteractive!.quoteFailure;
     } else {
       if (intervalFlag != null) {
         const parsed = parseInterval(intervalFlag);
