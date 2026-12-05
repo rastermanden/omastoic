@@ -941,6 +941,30 @@ test("setup retries pending daemon-reload and omastoic-prune.path restart after 
   }
 });
 
+test("a failed setup restart switches the Stoics off and the next healthy setup switches them back on (OMAS-2 finding 6)", async () => {
+  const s = sandbox();
+  try {
+    expect((await s.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
+    const toggle = join(s.home, "toggle");
+    expect(existsSync(toggle)).toBe(true);
+    s.put(join(s.home, "omastoic.service.active"), "");
+    s.put(join(s.home, "omastoic.service.enabled"), "");
+    // A changed install fingerprint (an update) forces a restart, which fails.
+    s.put(join(s.state, "installed"), "older version\n");
+    const failed = await s.cli(["setup", "--quiet"], { SYSTEMCTL_FAIL: "restart omastoic.service" });
+    expect(failed.code).toBe(1);
+    expect(existsSync(toggle)).toBe(false);
+    expect((await s.cli(["setup", "--quiet"])).code).toBe(0);
+    expect(existsSync(toggle)).toBe(true);
+    // An explicit off after a failure is not undone by a later setup.
+    expect((await s.cli(["off"])).code).toBe(0);
+    expect((await s.cli(["setup", "--quiet"])).code).toBe(0);
+    expect(existsSync(toggle)).toBe(false);
+  } finally {
+    s.cleanup();
+  }
+}, 30000);
+
 test("uninstall runs daemon-reload once after removing unit files and retries pending reload on failure", async () => {
   const s = sandbox();
   try {

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { existsSync, readFileSync, statSync, utimesSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { root, sandbox } from "./sandbox.ts";
 
@@ -86,4 +86,29 @@ test("CLI transactions recover after a Bash cleanup holder is killed", async () 
     expect((await s.cli(["config", "--interval", "120"])).code).toBe(0);
     expect(JSON.parse(readFileSync(join(s.config, "omastoic/config.json"), "utf8")).interval).toBe(120);
   } finally { s.cleanup(); }
+});
+
+test("a rewritten file keeps its mode and a new one gets the umask default (OMAS-2 finding 10)", async () => {
+  const s = sandbox();
+  try {
+    const kept = join(s.home, "kept.txt");
+    const fresh = join(s.home, "fresh.txt");
+    writeFileSync(kept, "old\n", { mode: 0o644 });
+    chmodSync(kept, 0o644);
+    const script = `import { atomicWrite } from ${lockModule}; process.umask(0o022); atomicWrite(process.argv[1], "new\\n"); atomicWrite(process.argv[2], "new\\n");`;
+    const ran = Bun.spawnSync(["bun", "-e", script, kept, fresh]);
+    expect(ran.exitCode).toBe(0);
+    expect(readFileSync(kept, "utf8")).toBe("new\n");
+    expect(statSync(kept).mode & 0o777).toBe(0o644);
+    expect(statSync(fresh).mode & 0o777).toBe(0o644);
+  } finally { s.cleanup(); }
+});
+
+test("the render-png default output is a fresh private path, not a fixed /tmp name (OMAS-2 finding 10)", async () => {
+  const { defaultPreviewPath } = await import("../src/png.ts");
+  const a = defaultPreviewPath();
+  const b = defaultPreviewPath();
+  expect(a).not.toBe("/tmp/omastoic-preview.png");
+  expect(a).not.toBe(b);
+  expect(statSync(join(a, "..")).mode & 0o777).toBe(0o700);
 });

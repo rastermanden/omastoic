@@ -1,6 +1,6 @@
 // Small local transactions shared by CLI commands and daemon writes.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, fchmodSync, statSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -27,12 +27,20 @@ function writeDestination(path: string): string {
   return target;
 }
 
+/** Rewritten files keep the mode they had; new ones get the umask default, not 0600. */
+function existingMode(path: string): number | null {
+  try { return statSync(path).mode & 0o7777; }
+  catch { return null; }
+}
+
 export function atomicWrite(path: string, text: string): void {
   const destination = writeDestination(path);
   mkdirSync(dirname(destination), { recursive: true });
   const temp = `${destination}.omastoic-${randomUUID()}`;
   try {
-    writeFileSync(temp, text, { flag: "wx", mode: 0o600 });
+    writeFileSync(temp, text, { flag: "wx", mode: 0o666 });
+    const mode = existingMode(destination);
+    if (mode != null) chmodSync(temp, mode);
     renameSync(temp, destination);
   } finally {
     rmSync(temp, { force: true });
@@ -54,7 +62,7 @@ export function replaceIfUnchanged(path: string, expectedDigest: string, nextTex
   const destination = writeDestination(path);
   const temp = `${destination}.omastoic-${randomUUID()}`;
   const bytes = Buffer.from(nextText, "utf8");
-  const fd = openSync(temp, "wx", 0o600);
+  const fd = openSync(temp, "wx", 0o666);
   try {
     let offset = 0;
     while (offset < bytes.length) {
@@ -62,6 +70,8 @@ export function replaceIfUnchanged(path: string, expectedDigest: string, nextTex
       if (wrote <= 0) throw new Error("could not copy the screensaver backup");
       offset += wrote;
     }
+    const mode = existingMode(destination);
+    if (mode != null) fchmodSync(fd, mode);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);

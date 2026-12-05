@@ -232,3 +232,19 @@ finally:
     s.cleanup();
   }
 });
+
+test("screensaver watcher sees a saver start, keeps seeing it, and notices when it exits", async () => {
+  const { screensaverWatcher } = await import("../src/hyprland.ts");
+  const seen = screensaverWatcher();
+  expect(seen()).toBe(false);
+  const saver = Bun.spawn(["bash", "-c", "exec -a /usr/lib/omarchy-screensaver/omarchy-screensaver sleep 30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  try {
+    await Bun.sleep(150);
+    expect(seen()).toBe(true);
+    expect(seen()).toBe(true);
+  } finally {
+    saver.kill();
+    await saver.exited;
+  }
+  expect(seen()).toBe(false);
+});

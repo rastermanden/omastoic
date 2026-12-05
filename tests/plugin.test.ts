@@ -55,10 +55,10 @@ for (const failure of ["completion conflict", "enable --now omastoic-prune.path"
       expect(failed.code).toBe(1);
       expect(readFileSync(join(s.state, "installed"), "utf8")).toBe(marker);
       expect(readFileSync(branding, "utf8")).toBe("my chosen art\n");
-      expect(existsSync(join(s.home, "toggle"))).toBe(false);
+      expect(existsSync(s.toggle)).toBe(false);
       if (failure === "completion conflict") s.put(completion, originalCompletion);
       expect((await s.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
-      expect(existsSync(join(s.home, "toggle"))).toBe(false);
+      expect(existsSync(s.toggle)).toBe(false);
       expect(existsSync(join(s.home, "omastoic.service.active"))).toBe(false);
       expect(readFileSync(branding, "utf8")).toBe("my chosen art\n");
     } finally { s.cleanup(); }

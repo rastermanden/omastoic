@@ -8,6 +8,6 @@
     "test": "bash tests/run",
     "verify": "bash scripts/verify.sh",
     "qml": "bun scripts/check-qml.ts",
-    "art": "bun scripts/fetch-sources.sh && bun scripts/transcode.ts"
+    "art": "bash scripts/fetch-sources.sh && bun scripts/transcode.ts"
   }
 }

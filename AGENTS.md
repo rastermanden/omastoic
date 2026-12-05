@@ -7,15 +7,18 @@ Each of those files is a thin pointer to this file. Codex, OpenCode, Cursor,
 Pi, Grok, and Antigravity read `AGENTS.md` directly. Edit only this file so
 the pointers stay in sync.
 
-Skills live in `.agents/skills/`. Every agent reads that directory except
-Claude Code, which reads `.claude/skills/`. That copy is a real directory kept
-identical to `.agents/skills/` by a verify check, because `omarchy plugin
-validate` rejects symlinks. Edit a skill in `.agents/skills/` and copy the
-change to `.claude/skills/`. The check fails when the two drift.
+Skills are not tracked on `main`. `omarchy plugin add` clones every tracked
+file, and the skills were 90% of an install. They live on the `agent-skills`
+branch. Run `scripts/dev-skills.sh` once per checkout: it copies them into
+`.agents/skills/`, which every agent reads except Claude Code, and into
+`.claude/skills/`, which Claude Code reads. Both are git-ignored real copies,
+never symlinks, because `omarchy plugin validate` rejects symlinks. Change a
+skill on the `agent-skills` branch, not in the copies.
 
 ## Before any change
 
-Read `.agents/skills/projekt-workflow/SKILL.md`. It defines the loop for every
+Run `scripts/dev-skills.sh` if `.agents/skills/` is missing, then read
+`.agents/skills/projekt-workflow/SKILL.md`. It defines the loop for every
 change: an issue with a Done-check, blast radius, build, verify, an independent
 review, and the owner as publish gate. Read [VISION.md](VISION.md) too. Every
 issue and change is checked against it.
@@ -118,9 +121,9 @@ Rules from past corrections, each with what enforces it.
   when a delegate does that.
 - Green `bun run verify` and green CI are not done on their own. The working
   loop above is part of done, and its review and unslop steps are not optional.
-- Never put symlinks in the agent directories, and exclude every agent file
-  from `.gitattributes` and `install.sh`. `omarchy plugin validate` rejects
-  symlinks anywhere in a plugin folder, so `.claude/skills/` must stay a real
-  mirror of `.agents/skills/`. `tests/agent-config.test.ts` fails on any
-  symlink under `.agents`, `.claude`, `.cursor`, or `.gemini`, on mirror drift,
-  or on a missing pointer or exclusion.
+- Never put symlinks in the agent directories, never track the skills on
+  `main`, and exclude every agent file from `.gitattributes` and `install.sh`.
+  `omarchy plugin validate` rejects symlinks anywhere in a plugin folder, and
+  `omarchy plugin add` clones every tracked file. `tests/agent-config.test.ts`
+  fails on a tracked skill file, a symlink under `.agents`, `.claude`,
+  `.cursor`, or `.gemini`, or a missing pointer or exclusion.

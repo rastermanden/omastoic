@@ -586,7 +586,7 @@ commit_branding() {
     return 2
   fi
   if [[ -n ${OMASTOIC_BEFORE_BRANDING_REPLACE:-} ]]; then
-    if ! bash -c "$OMASTOIC_BEFORE_BRANDING_REPLACE"; then
+    if ! "$OMASTOIC_BEFORE_BRANDING_REPLACE"; then
       rm -f -- "$tmp"
       echo "omastoic: could not finish the screensaver restore — leaving the active file and the backup" >&2
       return 2

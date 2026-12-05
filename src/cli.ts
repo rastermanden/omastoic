@@ -24,7 +24,7 @@ import { dirname, join } from "node:path";
 import { AUTHOR_SLUG, cellWidth, compose, indexBundled, indexCustom, loadArt, normalizeAuthorDates, parseAuthors, parseQuotes, pick, canonicalQuoteId, truncateCells, wrap, type Author, type BundledQuote, type Quote } from "./canvas.ts";
 import { headerPortraitLayout, padPortrait, panelPreviewPortrait, PORTRAIT_COLS, PORTRAIT_ROWS, portraitDownscale, previewPortraitLayout, transcodePortrait } from "./portrait.ts";
 import { pickPortraitImage, PORTRAIT_PICKER_EXIT } from "./file-picker.ts";
-import { screensaverIsRunning, screensaverSize, screensaverWindowEvents, waitForLiveGrid } from "./hyprland.ts";
+import { screensaverIsRunning, screensaverWatcher, screensaverSize, screensaverWindowEvents, waitForLiveGrid } from "./hyprland.ts";
 import {
   CALM_EFFECTS,
   explainLauncherFailure,
@@ -39,7 +39,7 @@ import { ChunkSource, pickAuthors } from "./author-picker.ts";
 import { pickQuotes, type QuoteRow } from "./quote-picker.ts";
 import { askConfirm, askLine, askText } from "./line-prompt.ts";
 import { LEGACY_PLUGIN_ID, PLUGIN_ID } from "./plugin-id.ts";
-import { renderCanvasPng, themeForeground } from "./png.ts";
+import { defaultPreviewPath, renderCanvasPng, themeForeground } from "./png.ts";
 import { parsePanelSizeCommand, readPanelSize, writePanelSize } from "./panel-size.ts";
 import {
   assertSafeInstallationBoundary,
@@ -114,6 +114,9 @@ const USER_AUTHORS_FILE = join(USER_CONFIG, "authors.tsv");
 const USER_ART_DIR = join(USER_CONFIG, "art");
 const owned = new OwnedFiles(STATE);
 const DISPLACED = join(STATE, "displaced.kind");
+// Set when a failed setup switched the Stoics off, so the next healthy setup
+// switches them back on. `off` clears it: an explicit stand-down wins.
+const PENDING_REENABLE = join(STATE, "pending-reenable");
 const PANEL_SIZE_FILE = join(STATE, "panel-size.json");
 const PENDING_RELOAD = join(STATE, "pending-daemon-reload");
 const PENDING_PRUNE_RESTART = join(STATE, "pending-prune-restart");
@@ -378,6 +381,14 @@ const enabled = () =>
     ? quiet(["omarchy-toggle-enabled", TOGGLE]).exitCode === 0
     : false;
 
+/**
+ * Omarchy keeps a toggle as a flag file, which is all omarchy-toggle-enabled
+ * checks. A present file answers without a process; a missing one still asks
+ * the command, so a changed Omarchy layout costs speed, never correctness.
+ */
+const toggleFlag = (): string => join(process.env.HOME ?? "", ".local/state/omarchy/toggles", TOGGLE);
+const enabledCheap = (): boolean => existsSync(toggleFlag()) || enabled();
+
 const setEnabled = (on: boolean) => {
   if (quiet(["omarchy-toggle", TOGGLE, on ? "on" : "off"]).exitCode !== 0) throw new Error("could not change Omarchy's omastoic toggle");
 };
@@ -400,7 +411,7 @@ const brandingSlot = createBrandingSlot({
   beforeReplace: () => {
     const hook = process.env.OMASTOIC_BEFORE_BRANDING_REPLACE;
     if (!hook) return;
-    const ran = Bun.spawnSync(["bash", "-c", hook], { env: process.env });
+    const ran = Bun.spawnSync([hook], { env: process.env });
     if (ran.exitCode !== 0) throw new Error("could not finish the screensaver restore");
   },
 });
@@ -493,6 +504,7 @@ async function on(): Promise<number> {
 }
 
 async function off(): Promise<number> {
+  rmSync(PENDING_REENABLE, { force: true });
   setEnabled(false);
   await stopDaemon();
   await restoreSlot();
@@ -675,6 +687,7 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
   checkLauncher();
   withBlock(await Bun.file(MENU).text().catch(() => "{\n}\n"));
   for (const [id, path, body, legacy] of artifacts) owned.check(id, path, body, legacy);
+  const wasEnabled = enabled();
   try {
     atomicWrite(CONFIG_ROOT_FILE, `${canonicalPath(CONFIG_HOME)}\n`);
     atomicWrite(DATA_ROOT_FILE, `${canonicalPath(DATA_HOME)}\n`);
@@ -707,9 +720,11 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
       else if (!pruneActive) await checkedSystemctl(["start", "omastoic-prune.path"]);
     }
     rmSync(PENDING_PRUNE_RESTART, { force: true });
-    if (opts.onFirst && first) {
+    const reenable = existsSync(PENDING_REENABLE) && !enabled();
+    if ((opts.onFirst && first) || reenable) {
       const code = await on();
       if (code) throw new Error("could not activate the Stoics");
+      rmSync(PENDING_REENABLE, { force: true });
     } else if (enabled()) {
       const needsRestart = previous !== marker || unitChanged;
       const active = isUnitActive("omastoic.service");
@@ -726,6 +741,7 @@ async function setup(opts: SetupOpts = {}): Promise<number> {
     await runSystemctl(["disable", "--now", "omastoic-prune.path"]);
     if (existsSync(WRITTEN) && ownsBranding()) await restoreSlot();
     setEnabled(false);
+    if (wasEnabled) atomicWrite(PENDING_REENABLE, "1\n");
     throw error;
   }
   if ((await installedBackend()) === "native") say("→ a new quote each time the screensaver starts");
@@ -838,21 +854,44 @@ async function rotate(onStop?: () => void): Promise<boolean> {
  * visible. Watch for it to leave, then write the quote the next start will
  * read. A quote written while it was up (`omastoic next`) is kept.
  */
+/** Slower than the old 400 ms: the saver outlasts a poll, and the rotation only has to land before the next start. */
+const NATIVE_POLL_MS = Number(process.env.OMASTOIC_POLL_MS) > 0 ? Number(process.env.OMASTOIC_POLL_MS) : 2000;
+
 async function daemonNative(): Promise<number> {
   if (!enabled()) {
     console.log("omastoic: parked (omastoic toggle to bring the Stoics back)");
     return 0;
   }
 
-  let running = screensaverIsRunning();
+  const sawScreensaver = screensaverWatcher();
+  let running = sawScreensaver();
   let shown: string | null = running ? await brandingDigest() : null;
   if (!running && !(await rotate())) return 0;
 
+  // Re-hashing the slot is only needed when its file changed since we last
+  // found it ours; size and mtime stand in for a change.
+  let verified: string | null = null;
+  const slotStamp = (): string | null => {
+    try {
+      const st = lstatSync(BRANDING);
+      return `${st.size}:${st.mtimeMs}:${st.ino}`;
+    } catch {
+      return null;
+    }
+  };
+  const stillOwnsBranding = (): boolean => {
+    const stamp = slotStamp();
+    if (stamp !== null && stamp === verified) return true;
+    const owns = ownsBranding();
+    verified = owns ? stamp : null;
+    return owns;
+  };
+
   while (true) {
-    await Bun.sleep(400);
-    if (!enabled()) return 0;
-    const now = screensaverIsRunning();
-    if (!now && !ownsBranding()) {
+    await Bun.sleep(NATIVE_POLL_MS);
+    if (!enabledCheap()) return 0;
+    const now = sawScreensaver();
+    if (!now && !stillOwnsBranding()) {
       standAside();
       return 0;
     }
@@ -863,6 +902,7 @@ async function daemonNative(): Promise<number> {
       // digest is either `next` or someone else's art; the idle check stands
       // aside when we no longer own it.
       if ((current === null || current === shown) && !(await rotate())) return 0;
+      verified = null;
       shown = null;
     }
     running = now;
@@ -940,11 +980,14 @@ const CONFIG_FLAGS = new Set([...CONFIG_VALUE_FLAGS, ...CONFIG_BOOL_FLAGS]);
 type ParsedConfigFlags = {
   values: Map<string, Array<string | undefined>>;
   bools: Set<string>;
+  /** Arguments that are neither a known flag nor the value of one. */
+  unknown: string[];
 };
 
 function parseConfigFlags(rest: string[]): ParsedConfigFlags {
   const values = new Map<string, Array<string | undefined>>();
   const bools = new Set<string>();
+  const unknown: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
     if (CONFIG_BOOL_FLAGS.has(arg)) {
@@ -958,9 +1001,11 @@ function parseConfigFlags(rest: string[]): ParsedConfigFlags {
       list.push(hasValue ? next : undefined);
       values.set(arg, list);
       if (hasValue) i += 1;
+      continue;
     }
+    unknown.push(arg);
   }
-  return { values, bools };
+  return { values, bools, unknown };
 }
 
 async function pickAuthorList(roster: Map<string, { name: string }>, selected: string[], io: ConfigIo): Promise<string[] | undefined> {
@@ -1951,8 +1996,26 @@ async function validateQuoteFlagsForReplace(
   return checked.ok ? { ok: true } : { ok: false, error: checked.error };
 }
 
+/** Re-read authors, custom quotes and the combined catalog after an author edit. */
+async function reloadRoster(bundled: BundledQuote[]): Promise<{
+  roster: Map<string, Author>;
+  slugs: string[];
+  custom: Awaited<ReturnType<typeof indexedCustom>>;
+  catalog: QuoteChoice[];
+}> {
+  const roster = await authors();
+  const custom = await indexedCustom();
+  return { roster, slugs: [...roster.keys()], custom, catalog: [...choicesOf(bundled), ...choicesOf(custom.quotes)] };
+}
+
 async function configure(rest: string[]): Promise<number> {
   const parsedFlags = parseConfigFlags(rest);
+  if (parsedFlags.unknown.length > 0) {
+    const first = parsedFlags.unknown[0]!;
+    console.error(first.startsWith("-") ? `omastoic: unknown option ${first}` : `omastoic: unexpected argument ${first}`);
+    console.error("omastoic: run `omastoic help config` for the options");
+    return 1;
+  }
   const singleFlag = (name: string): { present: boolean; value?: string } => {
     const list = parsedFlags.values.get(`--${name}`);
     return list ? { present: true, value: list[0] } : { present: false };
@@ -2321,29 +2384,27 @@ async function configure(rest: string[]): Promise<number> {
     preparedAuthor != null ||
     preparedReplace != null ||
     pendingRemoveAuthorSlug != null;
+  // Checked before the picker, so a refused run asks the person nothing first.
+  if (mayMutate) assertSafeInstallationBoundary();
 
-  const runConfigure = async (): Promise<number> => {
-    let roster = await authors();
-    let slugs = [...roster.keys()];
+  // The picker waits on a person, so it runs on an unlocked snapshot and
+  // only its answers are applied under the transaction lock below.
+  let pickedInteractive: { authors: string[]; quotes: NonNullable<Settings["quotes"]>; interval: number; quoteLines: string[] | null; quoteFailure: number | null } | null = null;
+  if (interactive) {
+    const roster = await authors();
+    const slugs = [...roster.keys()];
     const bundled = await bundledBook();
-    let customBook = await indexedCustom();
-    let catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+    const customBook = await indexedCustom();
     let current: Settings;
     try { current = await loadSettings(); }
     catch (error) {
       console.error(`omastoic: ${(error as Error).message}`);
       return 1;
     }
-    const beforeRotation = mayMutate ? await daemonRotationDigest(bundled) : null;
-
-    let next: Settings = { ...current };
+    const next: Settings = { ...current };
     let quoteLines: string[] | null = null;
     let quoteFailure: number | null = null;
-    let authorChanged = false;
-    let selectionTouched = false;
-    let replaceRollback: (() => void) | null = null;
-
-    if (interactive) {
+    {
       const io: ConfigIo = configIo(plain);
       try {
         const picked = await pickAuthorList(roster, current.authors ?? [], io);
@@ -2378,6 +2439,37 @@ async function configure(rest: string[]): Promise<number> {
       } finally {
         io.source.close();
       }
+    }
+    pickedInteractive = { authors: next.authors!, quotes: next.quotes!, interval: next.interval!, quoteLines, quoteFailure };
+  }
+
+  const runConfigure = async (): Promise<number> => {
+    let roster = await authors();
+    let slugs = [...roster.keys()];
+    const bundled = await bundledBook();
+    let customBook = await indexedCustom();
+    let catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+    let current: Settings;
+    try { current = await loadSettings(); }
+    catch (error) {
+      console.error(`omastoic: ${(error as Error).message}`);
+      return 1;
+    }
+    const beforeRotation = mayMutate ? await daemonRotationDigest(bundled) : null;
+
+    let next: Settings = { ...current };
+    let quoteLines: string[] | null = null;
+    let quoteFailure: number | null = null;
+    let authorChanged = false;
+    let selectionTouched = false;
+    let replaceRollback: (() => void) | null = null;
+
+    if (interactive) {
+      next.authors = pickedInteractive!.authors;
+      next.quotes = pickedInteractive!.quotes;
+      next.interval = pickedInteractive!.interval;
+      quoteLines = pickedInteractive!.quoteLines;
+      quoteFailure = pickedInteractive!.quoteFailure;
     } else {
       if (intervalFlag != null) {
         const parsed = parseInterval(intervalFlag);
@@ -2413,10 +2505,7 @@ async function configure(rest: string[]): Promise<number> {
           return 1;
         }
         authorChanged = true;
-        roster = await authors();
-        slugs = [...roster.keys()];
-        customBook = await indexedCustom();
-        catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+        ({ roster, slugs, custom: customBook, catalog } = await reloadRoster(bundled));
       }
 
       if (preparedReplace) {
@@ -2447,10 +2536,7 @@ async function configure(rest: string[]): Promise<number> {
         next = replaced.nextSettings;
         if (replaced.settingsRemapped) selectionTouched = true;
         replaceRollback = replaced.rollback;
-        roster = await authors();
-        slugs = [...roster.keys()];
-        customBook = await indexedCustom();
-        catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+        ({ roster, slugs, custom: customBook, catalog } = await reloadRoster(bundled));
       }
 
       if (pendingRemoveAuthorSlug) {
@@ -2490,10 +2576,7 @@ async function configure(rest: string[]): Promise<number> {
         }
         authorChanged = true;
         next = removed.nextSettings;
-        roster = await authors();
-        slugs = [...roster.keys()];
-        customBook = await indexedCustom();
-        catalog = [...choicesOf(bundled), ...choicesOf(customBook.quotes)];
+        ({ roster, slugs, custom: customBook, catalog } = await reloadRoster(bundled));
       }
 
       if (!pendingRemoveAuthorSlug && authorsFlag != null) {
@@ -2576,11 +2659,7 @@ async function configure(rest: string[]): Promise<number> {
     }
     return 0;
   };
-  if (mayMutate) {
-    assertSafeInstallationBoundary();
-    return locked(STATE, runConfigure);
-  }
-  return runConfigure();
+  return mayMutate ? locked(STATE, runConfigure) : runConfigure();
 }
 
 // --- panel ---------------------------------------------------------------------
@@ -3008,10 +3087,7 @@ async function panelApply(raw: string): Promise<number> {
         return 1;
       }
       authorMutated = true;
-      roster = await authors();
-      slugs = [...roster.keys()];
-      custom = await indexedCustom();
-      catalog = [...choicesOf(bundled), ...choicesOf(custom.quotes)];
+      ({ roster, slugs, custom: custom, catalog } = await reloadRoster(bundled));
     }
 
     if (preparedReplace) {
@@ -3024,10 +3100,7 @@ async function panelApply(raw: string): Promise<number> {
       next = replaced.nextSettings;
       if (replaced.settingsRemapped) selectionTouched = true;
       replaceRollback = replaced.rollback;
-      roster = await authors();
-      slugs = [...roster.keys()];
-      custom = await indexedCustom();
-      catalog = [...choicesOf(bundled), ...choicesOf(custom.quotes)];
+      ({ roster, slugs, custom: custom, catalog } = await reloadRoster(bundled));
     }
 
     let panelNotice = "";
@@ -3054,10 +3127,7 @@ async function panelApply(raw: string): Promise<number> {
       if (removed.fallbackAuthor) {
         panelNotice = `Removed ${removed.author.name}. Rotation is now ${removed.fallbackAuthor.name}.`;
       }
-      roster = await authors();
-      slugs = [...roster.keys()];
-      custom = await indexedCustom();
-      catalog = [...choicesOf(bundled), ...choicesOf(custom.quotes)];
+      ({ roster, slugs, custom: custom, catalog } = await reloadRoster(bundled));
     }
 
     let added: Quote | null = null;
@@ -3595,7 +3665,7 @@ async function main(): Promise<number> {
       return 1;
     case "render-png": {
       // Used by scripts/preview.sh.
-      const [input, out = "/tmp/omastoic-preview.png"] = rest;
+      const [input, out = defaultPreviewPath()] = rest;
       if (!input) {
         console.error("usage: omastoic render-png <canvas.txt> [out.png]");
         return 1;
