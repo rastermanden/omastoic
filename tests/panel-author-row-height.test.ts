@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { root } from "../scripts/check-qml.ts";
+import { createIsolatedEnv } from "../scripts/isolated-env.ts";
 
 const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
 const panel = () => readFileSync(join(root, String(manifest.entryPoints.panel)), "utf8");
@@ -289,14 +290,20 @@ Item {
 `,
     );
 
-    const run = Bun.spawnSync(
-      [runner, "-input", join(scratch, "tst_author_row_height.qml"), "-import", scratch],
-      {
-        env: { ...process.env, QT_QPA_PLATFORM: "offscreen" },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    const isolated = createIsolatedEnv({ prefix: "omastoic-row-height-env-", noSystemctl: true });
+    let run;
+    try {
+      run = Bun.spawnSync(
+        [runner, "-input", join(scratch, "tst_author_row_height.qml"), "-import", scratch],
+        {
+          env: { ...isolated.env, QT_QPA_PLATFORM: "offscreen" },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+    } finally {
+      isolated.cleanup();
+    }
     const combined = `${run.stdout.toString()}\n${run.stderr.toString()}`;
     expect(run.exitCode, combined).toBe(0);
     expect(combined, combined).toContain("3 passed, 0 failed");

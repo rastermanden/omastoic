@@ -13,6 +13,7 @@ import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlin
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { entryPoints, hostShell, root } from "./check-qml.ts";
+import { createIsolatedEnv } from "./isolated-env.ts";
 
 const author = (slug: string, name: string, dates: string, selected: boolean) => ({ slug, name, dates, custom: false, selected });
 const sample = (slug: string, name: string, dates: string) => ({
@@ -127,8 +128,10 @@ export function smoke(timeoutMs = 8000): { skipped?: string; log: string; payloa
   if (!Bun.which("quickshell")) return { skipped: "quickshell is not installed", log: "", payload: "" };
   if (!process.env.WAYLAND_DISPLAY) return { skipped: "no Wayland session", log: "", payload: "" };
   const dir = fixture();
+  const isolated = createIsolatedEnv({ prefix: "omastoic-smoke-", preserveWayland: true, noSystemctl: true });
   try {
     const run = Bun.spawnSync(["timeout", String(Math.ceil(timeoutMs / 1000)), "quickshell", "-p", join(dir, "shell.qml")], {
+      env: isolated.env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -139,6 +142,7 @@ export function smoke(timeoutMs = 8000): { skipped?: string; log: string; payloa
     } catch { /* the panel never saved */ }
     return { log, payload };
   } finally {
+    isolated.cleanup();
     rmSync(dir, { recursive: true, force: true });
   }
 }

@@ -5,7 +5,7 @@ import { root, sandbox } from "./sandbox.ts";
 // type the keys for that stage. One keystroke per prompt is not enough any more,
 // because every prompt in `omastoic config` now belongs to the CLI itself.
 const ptyScript = [
-  "import binascii, fcntl, json, os, pty, select, struct, sys, termios",
+  "import binascii, fcntl, json, os, pty, select, struct, sys, termios, time",
   "pid, fd = pty.fork()",
   "if pid == 0:",
   "    cols = int(os.environ.get('PTY_COLS', '0') or '0')",
@@ -39,6 +39,11 @@ const ptyScript = [
   "            seen = seen[seen.index(marker) + len(marker):]",
   "        else:",
   "            seen = b''",
+  "        gate = steps[index].get('gate')",
+  "        if gate:",
+  "            open(gate, 'w').close()",
+  "            while os.path.exists(gate):",
+  "                time.sleep(0.05)",
   "        os.write(fd, binascii.unhexlify(steps[index]['keys']))",
   "        index += 1",
   "_, status = os.waitpid(pid, 0)",
@@ -46,7 +51,12 @@ const ptyScript = [
   "raise SystemExit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)",
 ].join("\n");
 
-export type PtyStep = { marker: string; keys: string };
+/**
+ * A step with a gate pauses before typing its keys: the driver creates the gate
+ * file once the marker shows, and types only after the test removes it, so the
+ * test can change the world while that prompt is open.
+ */
+export type PtyStep = { marker: string; keys: string; gate?: string };
 
 // A real pty that waits for a prompt marker and then sends the process a signal,
 // so the test can see how the process died and whether it handed the tty back.
@@ -108,7 +118,7 @@ export function pty(s: ReturnType<typeof sandbox>, args: string[], steps: PtySte
   const hex = (text: string) => Buffer.from(text, "utf8").toString("hex");
   return s.exec(["/usr/bin/python3", "-c", ptyScript, process.execPath, join(root, "src/cli.ts"), ...args], {
     ...extra,
-    PTY_STEPS: JSON.stringify(steps.map((step) => ({ marker: hex(step.marker), keys: hex(step.keys) }))),
+    PTY_STEPS: JSON.stringify(steps.map((step) => ({ marker: hex(step.marker), keys: hex(step.keys), gate: step.gate }))),
   });
 }
 

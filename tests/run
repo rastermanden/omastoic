@@ -12,9 +12,22 @@ if ! command -v bun >/dev/null 2>&1; then
   exit 1
 fi
 
+bun_bin="$(bun -e 'console.log(process.execPath)')"
+omarchy_bin="$(command -v omarchy || true)"
+if [[ -n $omarchy_bin ]]; then
+  omarchy_bin="$(readlink -f "$omarchy_bin" 2>/dev/null || printf '%s' "$omarchy_bin")"
+fi
+
+# Isolate HOME, XDG dirs, runtime dir, D-Bus, display, and systemctl so tests
+# never touch the caller's real ~/.config or systemd --user units.
+# shellcheck source=scripts/isolate-env.sh
+source "$root/scripts/isolate-env.sh"
+omastoic_isolate_env "omastoic-run"
+trap 'rm -rf "$OMASTOIC_ISOLATED_ROOT"' EXIT
+
 # The suite includes tests/qml.test.ts, which lints the manifest's QML entry
 # points and runs Qt Quick interaction tests (failing closed in CI when Qt is missing).
-bun test --timeout 120000 tests
+"$bun_bin" test --timeout 120000 tests
 
 shopt -s nullglob
 shell_scripts=(
@@ -30,8 +43,8 @@ for script in "${shell_scripts[@]}"; do
   bash -n "$script"
 done
 
-if command -v omarchy >/dev/null 2>&1; then
-  omarchy plugin validate "$root"
+if [[ -n $omarchy_bin ]]; then
+  "$omarchy_bin" plugin validate "$root"
 fi
 
 printf 'All portable plugin checks passed.\n'

@@ -12,12 +12,19 @@ validator=""
 if [[ -n ${OMARCHY_TEST_ROOT:-} && -x ${OMARCHY_TEST_ROOT}/bin/omarchy ]]; then
   validator="${OMARCHY_TEST_ROOT}/bin/omarchy"
 elif command -v omarchy >/dev/null 2>&1; then
-  validator="omarchy"
+  validator="$(command -v omarchy)"
+fi
+if [[ -n $validator ]]; then
+  validator="$(readlink -f "$validator" 2>/dev/null || printf '%s' "$validator")"
 fi
 
 if [[ -n $validator ]]; then
-  archive="$(mktemp -d)"
-  trap 'rm -rf "$archive"' EXIT
+  # shellcheck source=scripts/isolate-env.sh
+  source "$root/scripts/isolate-env.sh"
+  omastoic_isolate_env "omastoic-verify"
+  trap 'rm -rf "$OMASTOIC_ISOLATED_ROOT"' EXIT
+  archive="$OMASTOIC_ISOLATED_ROOT/archive"
+  mkdir -p "$archive"
   # Agent skills are export-ignore, so the archive check does not lint vendored skills.
   git archive HEAD | tar -xf - -C "$archive"
   "$validator" plugin validate "$archive"

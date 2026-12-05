@@ -1,14 +1,18 @@
 import { expect, test } from "bun:test";
-import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
+import { createIsolatedEnv, SYSTEMCTL_GUARD_EXIT, writeSystemctlGuard } from "../scripts/isolated-env.ts";
 import { transcodePortrait } from "../src/portrait.ts";
 import {
+  dbusUnixPath,
   isSystemBinaryPath,
   isTruthyEnv,
   parsePasswdHomedir,
   readPasswdHomedir,
   shouldSkipSystemctl,
+  systemdDirEscapesRealUser,
 } from "../src/systemctl.ts";
 import { root, sandbox } from "./sandbox.ts";
 
@@ -479,10 +483,9 @@ test("shouldSkipSystemctl unit rules cover real binaries, stubs, test envs, isol
   }
 });
 
-test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl in CLI or prune.sh", async () => {
+test("OMASTOIC_NO_SYSTEMCTL skips stubbed systemctl in CLI and prune.sh", async () => {
   const s = sandbox();
   try {
-    // 1. OMASTOIC_NO_SYSTEMCTL=1 skips even the stubbed systemctl in both CLI and prune.sh.
     expect((await s.cli(["setup", "--on-first", "--quiet"], { OMASTOIC_NO_SYSTEMCTL: "1" })).code).toBe(0);
     expect((await s.cli(["config", "--interval", "90"], { OMASTOIC_NO_SYSTEMCTL: "1" })).code).toBe(0);
     s.put(join(s.config, "omarchy/shell.json"), '{"plugins":[]}');
@@ -491,53 +494,91 @@ test("isolated HOME and OMASTOIC_NO_SYSTEMCTL never invoke real host systemctl i
   } finally {
     s.cleanup();
   }
+}, 20000);
 
-  // 2. Remove the stubbed systemctl so PATH resolves to the real system binary (/usr/bin/systemctl).
-  // Provide an unreachable DBUS_SESSION_BUS_ADDRESS and clear NODE_ENV/BUN_ENV:
-  // if either cli.ts or prune.sh invoked real `systemctl --user`, it would fail with exit 1.
-  if (existsSync("/usr/bin/systemctl") || existsSync("/bin/systemctl")) {
-    const isolated = sandbox();
-    const branding = join(isolated.config, "omarchy/branding/screensaver.txt");
-    isolated.put(branding, "host art\n");
-    rmSync(join(isolated.bin, "systemctl"), { force: true });
-    const realEnv: Record<string, string> = {
+const hostUid = process.getuid?.();
+const hasBwrapForSystemctl =
+  hostUid != null &&
+  Boolean(Bun.which("bwrap")) &&
+  Bun.spawnSync(
+    ["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", `/run/user/${hostUid}`, "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "/bin/true"],
+    { stdout: "ignore", stderr: "ignore" },
+  ).exitCode === 0;
+const hasRealSystemctl = existsSync("/usr/bin/systemctl") || existsSync("/bin/systemctl");
+
+test.skipIf(!hasBwrapForSystemctl || !hasRealSystemctl)("isolated HOME never invokes real host systemctl in CLI or prune.sh (bwrap)", () => {
+  const isolated = sandbox();
+  const branding = join(isolated.config, "omarchy/branding/screensaver.txt");
+  isolated.put(branding, "host art\n");
+  rmSync(join(isolated.bin, "systemctl"), { force: true });
+  const isoMount = "/tmp/omastoic-isolated-home";
+  const srcMount = "/tmp/omastoic-src";
+  const bunMount = "/tmp/omastoic-bun";
+  const bwrapExec = (cmd: string[]) => {
+    const envEntries: Record<string, string> = {
+      HOME: isoMount,
+      XDG_CONFIG_HOME: `${isoMount}/.config`,
+      XDG_STATE_HOME: `${isoMount}/.state`,
+      XDG_DATA_HOME: `${isoMount}/.data`,
+      XDG_CACHE_HOME: `${isoMount}/.cache`,
+      XDG_RUNTIME_DIR: `${isoMount}/runtime`,
+      SYSTEMD_UNIT_PATH: `${isoMount}/.config/systemd/user`,
+      HYPRLAND_INSTANCE_SIGNATURE: "test",
+      OMARCHY_PATH: `${isoMount}/host`,
+      PATH: `${isoMount}/bin:/usr/bin:/bin`,
       NODE_ENV: "",
       BUN_ENV: "",
       OMASTOIC_NO_SYSTEMCTL: "",
       DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/omastoic-test-bus",
     };
-    try {
-      const setupResult = await isolated.cli(["setup", "--on-first", "--quiet"], realEnv);
-      expect(setupResult.code).toBe(0);
-      expect(setupResult.stderr).toBe("");
+    const args = [
+      "--ro-bind", "/", "/",
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--tmpfs", "/tmp",
+      "--tmpfs", "/dev/shm",
+      "--tmpfs", `/run/user/${hostUid}`,
+      "--bind", isolated.home, isoMount,
+      "--ro-bind", root, srcMount,
+      "--ro-bind", realpathSync(process.execPath), bunMount,
+      "--clearenv",
+    ];
+    for (const [k, v] of Object.entries(envEntries)) args.push("--setenv", k, v);
+    args.push(...cmd);
+    const proc = Bun.spawnSync(["bwrap", ...args], { stdout: "pipe", stderr: "pipe" });
+    return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+  };
+  try {
+    const setupResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "setup", "--on-first", "--quiet"]);
+    expect(setupResult.code, setupResult.stderr).toBe(0);
+    expect(setupResult.stderr).toBe("");
 
-      const statusResult = await isolated.cli(["status"], realEnv);
-      expect(statusResult.code).toBe(0);
-      expect(statusResult.stderr).toBe("");
+    const statusResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "status"]);
+    expect(statusResult.code, statusResult.stderr).toBe(0);
+    expect(statusResult.stderr).toBe("");
 
-      const configResult = await isolated.cli(["config", "--interval", "90"], realEnv);
-      expect(configResult.code).toBe(0);
-      expect(configResult.stderr).toBe("");
+    const configResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "config", "--interval", "90"]);
+    expect(configResult.code, configResult.stderr).toBe(0);
+    expect(configResult.stderr).toBe("");
 
-      const panelResult = await isolated.cli(["panel", "apply", JSON.stringify({ authors: ["marcus"] })], realEnv);
-      expect(panelResult.code).toBe(0);
-      expect(panelResult.stderr).toBe("");
+    const panelResult = bwrapExec([bunMount, `${srcMount}/src/cli.ts`, "panel", "apply", JSON.stringify({ authors: ["marcus"] })]);
+    expect(panelResult.code, panelResult.stderr).toBe(0);
+    expect(panelResult.stderr).toBe("");
 
-      // Disable via prune.sh with real systemctl on PATH and isolated HOME.
-      isolated.put(join(isolated.config, "omarchy/shell.json"), '{"plugins":[]}');
-      const pruneDisable = await isolated.prune(realEnv);
-      expect(pruneDisable.code).toBe(0);
-      expect(pruneDisable.stderr).toBe("");
-      expect(readFileSync(branding, "utf8")).toBe("host art\n");
+    // Disable via prune.sh with real systemctl on PATH inside bwrap and isolated HOME.
+    isolated.put(join(isolated.config, "omarchy/shell.json"), '{"plugins":[]}');
+    const pruneDisable = bwrapExec(["bash", `${srcMount}/scripts/prune.sh`]);
+    expect(pruneDisable.code, pruneDisable.stderr).toBe(0);
+    expect(pruneDisable.stderr).toBe("");
+    expect(readFileSync(branding, "utf8")).toBe("host art\n");
 
-      // Full removal via prune.sh (exercises disable omastoic-prune.path and daemon-reload).
-      rmSync(isolated.plugin, { recursive: true });
-      const pruneRemove = await isolated.prune(realEnv);
-      expect(pruneRemove.code).toBe(0);
-      expect(pruneRemove.stderr).toBe("");
-    } finally {
-      isolated.cleanup();
-    }
+    // Full removal via prune.sh (exercises disable omastoic-prune.path and daemon-reload).
+    rmSync(isolated.plugin, { recursive: true });
+    const pruneRemove = bwrapExec(["bash", `${srcMount}/scripts/prune.sh`]);
+    expect(pruneRemove.code, pruneRemove.stderr).toBe(0);
+    expect(pruneRemove.stderr).toBe("");
+  } finally {
+    isolated.cleanup();
   }
 }, 20000);
 
@@ -635,6 +676,12 @@ assert_true is_truthy_env " * "
 
 TEST_PW_HOME="${s.home}"
 HOME="${s.home}"
+XDG_CONFIG_HOME="${s.home}/.config"
+XDG_STATE_HOME="${s.home}/.local/state"
+XDG_DATA_HOME="${s.home}/.local/share"
+FAKE_RT="/run/user/999999/omastoic-nonexistent"
+XDG_RUNTIME_DIR="$FAKE_RT"
+DBUS_SESSION_BUS_ADDRESS="unix:path=$FAKE_RT/bus"
 OMASTOIC_NO_SYSTEMCTL=" false "
 NODE_ENV=""
 BUN_ENV=""
@@ -654,6 +701,76 @@ assert_true should_skip_systemctl
 HOME=" ${s.home} "
 assert_false should_skip_systemctl
 
+# Temp XDG_CONFIG_HOME outside passwdHome (including /dev/shm) skips real systemctl even when HOME matches.
+XDG_CONFIG_HOME="/tmp/omastoic-other-config-$$"
+assert_true should_skip_systemctl
+XDG_CONFIG_HOME="/dev/shm/omastoic-other-config-$$"
+assert_true should_skip_systemctl
+
+# Temp XDG_RUNTIME_DIR (including /dev/shm) skips real systemctl even when HOME and XDG_CONFIG_HOME match.
+XDG_CONFIG_HOME="${s.home}/.config"
+XDG_RUNTIME_DIR="/tmp/omastoic-other-runtime-$$"
+assert_true should_skip_systemctl
+XDG_RUNTIME_DIR="/dev/shm/omastoic-other-runtime-$$"
+assert_true should_skip_systemctl
+
+# Split DBUS_SESSION_BUS_ADDRESS pointing into /run/user outside XDG_RUNTIME_DIR skips real systemctl.
+XDG_RUNTIME_DIR="/var/run/custom-runtime-$$"
+DBUS_SESSION_BUS_ADDRESS="unix:path=$FAKE_RT/bus"
+assert_true should_skip_systemctl
+
+# Unset XDG_RUNTIME_DIR with /run/user D-Bus address also skips real systemctl.
+XDG_RUNTIME_DIR=""
+DBUS_SESSION_BUS_ADDRESS="unix:path=$FAKE_RT/bus"
+assert_true should_skip_systemctl
+
+# Symlinked systemd directory pointing into passwdHome/.config/systemd skips real systemctl.
+XDG_RUNTIME_DIR="$FAKE_RT"
+DBUS_SESSION_BUS_ADDRESS="unix:path=$FAKE_RT/bus"
+mkdir -p "${s.home}/.config/systemd/user" "${s.home}/temp-shell-cfg"
+ln -s "${s.home}/.config/systemd" "${s.home}/temp-shell-cfg/systemd"
+XDG_CONFIG_HOME="${s.home}/temp-shell-cfg"
+assert_true should_skip_systemctl
+
+# Per-file symlinks for omastoic-prune.path and omastoic-prune.service skip real systemctl.
+mkdir -p "${s.home}/per-file-cfg/systemd/user"
+ln -s "${s.home}/.config/systemd/user/omastoic-prune.path" "${s.home}/per-file-cfg/systemd/user/omastoic-prune.path"
+XDG_CONFIG_HOME="${s.home}/per-file-cfg"
+assert_true should_skip_systemctl
+
+# Dangling symlink into missing passwdHome/.config/systemd/user also skips real systemctl.
+rm -rf "${s.home}/.config/systemd"
+mkdir -p "${s.home}/temp-dangling-cfg/systemd"
+ln -s "${s.home}/.config/systemd/user" "${s.home}/temp-dangling-cfg/systemd/user"
+XDG_CONFIG_HOME="${s.home}/temp-dangling-cfg"
+assert_true should_skip_systemctl
+
+# dbus-run-session with socket in /tmp while XDG_RUNTIME_DIR is /run/user/... stays allowed.
+XDG_CONFIG_HOME="${s.home}/.config"
+DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/dbus-session-test-$$"
+assert_false should_skip_systemctl
+
+# Non-default XDG_CONFIG_HOME alongside an existing default install skips real systemctl.
+DBUS_SESSION_BUS_ADDRESS="unix:path=$FAKE_RT/bus"
+mkdir -p "${s.home}/custom-xdg/systemd/user"
+XDG_CONFIG_HOME="${s.home}/custom-xdg"
+assert_true should_skip_systemctl
+
+# Non-temp custom XDG_CONFIG_HOME on a clean user home without competing default install stays allowed.
+FRESH_HOME="${s.home}/fresh-custom-user"
+mkdir -p "$FRESH_HOME/custom-xdg/systemd/user"
+TEST_PW_HOME="$FRESH_HOME"
+HOME="$FRESH_HOME"
+XDG_CONFIG_HOME="$FRESH_HOME/custom-xdg"
+XDG_STATE_HOME="$FRESH_HOME/.local/state"
+XDG_DATA_HOME="$FRESH_HOME/.local/share"
+assert_false should_skip_systemctl
+
+TEST_PW_HOME="${s.home}"
+HOME="${s.home}"
+XDG_CONFIG_HOME="${s.home}/.config"
+XDG_STATE_HOME="${s.home}/.local/state"
+XDG_DATA_HOME="${s.home}/.local/share"
 OMASTOIC_NO_SYSTEMCTL=" true "
 assert_true should_skip_systemctl
 `;
@@ -879,4 +996,391 @@ test("uninstall runs daemon-reload once after removing unit files and retries pe
   } finally {
     s.cleanup();
   }
+});
+
+test("shouldSkipSystemctl guards temp XDG dirs, split D-Bus, and symlinked systemd dirs without weakening normal sessions", () => {
+  const fakeRuntime = "/run/user/999999/omastoic-nonexistent";
+  const fakeBus = `unix:path=${fakeRuntime}/bus`;
+
+  expect(dbusUnixPath(fakeBus)).toBe(`${fakeRuntime}/bus`);
+  expect(dbusUnixPath(`unix:abstract=/tmp/foo;${fakeBus},guid=abc`)).toBe(`${fakeRuntime}/bus`);
+  expect(dbusUnixPath(undefined)).toBeNull();
+
+  // Normal production user session: real systemctl stays allowed.
+  expect(
+    shouldSkipSystemctl({
+      env: {
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/home/user/.config",
+        XDG_RUNTIME_DIR: fakeRuntime,
+        DBUS_SESSION_BUS_ADDRESS: fakeBus,
+      },
+      systemctlPath: "/usr/bin/systemctl",
+      passwdHome: "/home/user",
+    }),
+  ).toBe(false);
+
+  // Custom non-temp XDG_CONFIG_HOME with no symlinked systemd dir: stays allowed.
+  expect(
+    shouldSkipSystemctl({
+      env: {
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/home/user/.xdg/config",
+        XDG_RUNTIME_DIR: fakeRuntime,
+        DBUS_SESSION_BUS_ADDRESS: fakeBus,
+      },
+      systemctlPath: "/usr/bin/systemctl",
+      passwdHome: "/home/user",
+    }),
+  ).toBe(false);
+
+  // Temp XDG_CONFIG_HOME with matching HOME: skipped.
+  expect(
+    shouldSkipSystemctl({
+      env: {
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/tmp/omastoic-temp-shell/.config",
+        XDG_RUNTIME_DIR: fakeRuntime,
+      },
+      systemctlPath: "/usr/bin/systemctl",
+      passwdHome: "/home/user",
+    }),
+  ).toBe(true);
+
+  // Temp XDG_RUNTIME_DIR with matching HOME: skipped.
+  expect(
+    shouldSkipSystemctl({
+      env: {
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/home/user/.config",
+        XDG_RUNTIME_DIR: "/tmp/omastoic-temp-runtime",
+      },
+      systemctlPath: "/usr/bin/systemctl",
+      passwdHome: "/home/user",
+    }),
+  ).toBe(true);
+
+  // Split DBUS_SESSION_BUS_ADDRESS pointing into /run/user while XDG_RUNTIME_DIR is isolated: skipped.
+  expect(
+    shouldSkipSystemctl({
+      env: {
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/home/user/.config",
+        XDG_RUNTIME_DIR: "/var/run/isolated-runtime",
+        DBUS_SESSION_BUS_ADDRESS: fakeBus,
+      },
+      systemctlPath: "/usr/bin/systemctl",
+      passwdHome: "/home/user",
+    }),
+  ).toBe(true);
+
+  // Legitimate dbus-run-session under /tmp while XDG_RUNTIME_DIR is /run/user/...: stays allowed.
+  expect(
+    shouldSkipSystemctl({
+      env: {
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/home/user/.config",
+        XDG_RUNTIME_DIR: fakeRuntime,
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/dbus-user-session",
+      },
+      systemctlPath: "/usr/bin/systemctl",
+      passwdHome: "/home/user",
+    }),
+  ).toBe(false);
+
+  // Symlinked systemd directory (existing, dangling, multi-hop, and symlinked ancestor) escaping into passwdHome/.config/systemd.
+  const scratch = mkdtempSync(join(tmpdir(), "omastoic-symlink-guard-"));
+  try {
+    const realRoot = join(scratch, "var-home");
+    const homeAlias = join(scratch, "home-alias");
+    mkdirSync(realRoot, { recursive: true });
+    symlinkSync(realRoot, homeAlias);
+
+    const fakePasswdHome = join(homeAlias, "user-home");
+    const realSystemd = join(fakePasswdHome, ".config/systemd");
+    const tempShellConfig = join(fakePasswdHome, "temp-shell-config");
+    mkdirSync(join(realSystemd, "user"), { recursive: true });
+    mkdirSync(tempShellConfig, { recursive: true });
+    symlinkSync(realSystemd, join(tempShellConfig, "systemd"));
+
+    expect(systemdDirEscapesRealUser(tempShellConfig, fakePasswdHome, fakePasswdHome)).toBe(true);
+    expect(
+      shouldSkipSystemctl({
+        env: {
+          HOME: fakePasswdHome,
+          XDG_CONFIG_HOME: tempShellConfig,
+          XDG_RUNTIME_DIR: fakeRuntime,
+          DBUS_SESSION_BUS_ADDRESS: fakeBus,
+        },
+        systemctlPath: "/usr/bin/systemctl",
+        passwdHome: fakePasswdHome,
+      }),
+    ).toBe(true);
+
+    // Multi-hop dangling symlink pointing at passwdHome/.config/systemd/user through a symlinked home ancestor.
+    const hopDir = join(scratch, "hop");
+    const tempShellDangling = join(fakePasswdHome, "temp-shell-dangling");
+    mkdirSync(hopDir, { recursive: true });
+    mkdirSync(join(tempShellDangling, "systemd"), { recursive: true });
+    rmSync(realSystemd, { recursive: true, force: true });
+    symlinkSync(join(realSystemd, "user"), join(hopDir, "target-link"));
+    symlinkSync(join(hopDir, "target-link"), join(tempShellDangling, "systemd/user"));
+    expect(systemdDirEscapesRealUser(tempShellDangling, fakePasswdHome, fakePasswdHome)).toBe(true);
+
+    // Isolated HOME pointing directly at real user's .config is also treated as an escape.
+    expect(systemdDirEscapesRealUser(join(fakePasswdHome, ".config"), fakePasswdHome, join(scratch, "other-home"))).toBe(false);
+    mkdirSync(join(realSystemd, "user"), { recursive: true });
+    expect(systemdDirEscapesRealUser(join(fakePasswdHome, ".config"), fakePasswdHome, join(scratch, "other-home"))).toBe(true);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("systemctl guard shim refuses omastoic.service actions and isolates temp XDG, runtime, D-Bus, and Wayland", async () => {
+  const hostMockRuntime = mkdtempSync(join(tmpdir(), "omastoic-host-rt-"));
+  try {
+    writeFileSync(join(hostMockRuntime, "wayland-99"), "");
+    writeFileSync(join(hostMockRuntime, "bus"), "");
+    mkdirSync(join(hostMockRuntime, "systemd"), { recursive: true });
+    writeFileSync(join(hostMockRuntime, "systemd/private"), "");
+
+    const isolated = createIsolatedEnv({
+      prefix: "omastoic-guard-proof-",
+      preserveWayland: true,
+      baseEnv: {
+        ...process.env,
+        XDG_RUNTIME_DIR: hostMockRuntime,
+        WAYLAND_DISPLAY: "wayland-99",
+        DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(hostMockRuntime, "bus")}`,
+      },
+    });
+    const guardLog = join(isolated.root, "guard.log");
+    try {
+      expect(isolated.guardPath).toBeTruthy();
+      expect(isolated.env.HOME).toBe(isolated.home);
+      expect(isolated.env.XDG_CONFIG_HOME).toBe(isolated.config);
+      expect(isolated.env.XDG_RUNTIME_DIR).toBe(isolated.runtime);
+      expect(isolated.env.SYSTEMD_UNIT_PATH).toBe(isolated.systemdUserDir);
+      expect(isolated.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+      // Only the Wayland socket is bridged; D-Bus and systemd sockets stay absent.
+      expect(lstatSync(join(isolated.runtime, "wayland-99")).isSymbolicLink()).toBe(true);
+      expect(existsSync(join(isolated.runtime, "bus"))).toBe(false);
+      expect(existsSync(join(isolated.runtime, "systemd"))).toBe(false);
+
+      // Every mutating systemctl --user call against omastoic.service is refused by the guard shim.
+      for (const action of [
+        ["--user", "start", "omastoic.service"],
+        ["--user", "stop", "omastoic.service"],
+        ["--user", "restart", "omastoic.service"],
+        ["--user", "enable", "--now", "omastoic.service"],
+        ["--user", "disable", "--now", "omastoic.service"],
+      ]) {
+        const res = Bun.spawnSync(["systemctl", ...action], {
+          env: { ...isolated.env, OMASTOIC_SYSTEMCTL_GUARD_LOG: guardLog },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(res.exitCode).toBe(SYSTEMCTL_GUARD_EXIT);
+        expect(res.stderr.toString()).toContain("refusing systemctl");
+        expect(res.stderr.toString()).toContain("omastoic.service");
+      }
+
+      const logged = readFileSync(guardLog, "utf8").trim().split("\n");
+      expect(logged).toEqual([
+        "--user start omastoic.service",
+        "--user stop omastoic.service",
+        "--user restart omastoic.service",
+        "--user enable --now omastoic.service",
+        "--user disable --now omastoic.service",
+      ]);
+
+      // CLI setup with the guard shim on PATH (and OMASTOIC_NO_SYSTEMCTL unset) refuses instead of reaching real systemctl.
+      const s = sandbox();
+      try {
+        rmSync(join(s.bin, "systemctl"), { force: true });
+        const guardedCli = await s.cli(["setup", "--on-first", "--quiet"], {
+          PATH: `${isolated.bin}:${s.env.PATH}`,
+          OMASTOIC_NO_SYSTEMCTL: "",
+          OMASTOIC_SYSTEMCTL_GUARD_LOG: guardLog,
+        });
+        expect(guardedCli.code).toBe(1);
+        expect(guardedCli.stderr).toContain("refusing systemctl");
+        expect(existsSync(join(s.home, "omastoic.service.active"))).toBe(false);
+        expect(existsSync(join(s.home, "omastoic.service.enabled"))).toBe(false);
+      } finally {
+        s.cleanup();
+      }
+    } finally {
+      isolated.cleanup();
+    }
+  } finally {
+    rmSync(hostMockRuntime, { recursive: true, force: true });
+  }
+});
+
+test("prune.sh refuses to disable or delete a real omastoic.service, launcher, or state reached through a symlinked systemd folder", async () => {
+  const s = sandbox();
+  try {
+    // Seed a simulated "real user" home with an installed omastoic.service, launcher, prune.sh, and ownership ledger.
+    const realHome = join(s.home, "real-user");
+    const realConfig = join(realHome, ".config");
+    const realState = join(realHome, ".local/state/omastoic");
+    const realUnitDir = join(realConfig, "systemd/user");
+    const realUnit = join(realUnitDir, "omastoic.service");
+    const realLauncher = join(realHome, ".local/bin/omastoic");
+    const realLauncherTarget = join(realHome, "plugin-target/bin/omastoic");
+    const realPruneLib = join(realHome, ".local/lib/omastoic/prune.sh");
+    const unitContent = "[Unit]\nDescription=Real user service\n";
+    const pruneStubContent = "#!/usr/bin/env bash\nexit 0\n";
+    s.put(realUnit, unitContent);
+    s.put(realLauncherTarget, "#!/usr/bin/env bash\nexit 0\n");
+    mkdirSync(join(realHome, ".local/bin"), { recursive: true });
+    symlinkSync(realLauncherTarget, realLauncher);
+    s.put(realPruneLib, pruneStubContent);
+    s.put(join(realHome, "omastoic.service.active"), "");
+    s.put(join(realHome, "omastoic.service.enabled"), "");
+
+    const unitHash = new Bun.CryptoHasher("sha256").update(unitContent).digest("hex");
+    const pruneHash = new Bun.CryptoHasher("sha256").update(pruneStubContent).digest("hex");
+    s.put(join(realState, "owned/unit"), `${unitHash}\n`);
+    s.put(join(realState, "owned/prune-script"), `${pruneHash}\n`);
+    s.put(join(realState, "launcher.target"), `${realLauncherTarget}\n`);
+    s.put(join(realState, "installed"), "ok\n");
+
+    // Place temp-shell config INSIDE realHome so is_temp_path does NOT mask systemd_dir_escapes_real_user.
+    const tempShellConfig = join(realHome, "temp-shell/.config");
+    mkdirSync(tempShellConfig, { recursive: true });
+    symlinkSync(join(realConfig, "systemd"), join(tempShellConfig, "systemd"));
+    s.put(join(tempShellConfig, "omarchy/shell.json"), '{"plugins":[]}');
+
+    // Patch only passwd_home() in a copy of prune.sh to return our simulated realHome
+    // (never touching the host user's actual home or real systemd).
+    const pruneCopy = join(s.home, "prune-under-test.sh");
+    const originalPrune = readFileSync(join(root, "scripts/prune.sh"), "utf8");
+    const patchedPrune = originalPrune.replace(
+      /passwd_home\(\) \{[\s\S]*?\n\}/,
+      `passwd_home() { printf '%s' ${JSON.stringify(realHome)}; }`,
+    );
+    expect(patchedPrune).not.toBe(originalPrune);
+    writeFileSync(pruneCopy, patchedPrune);
+
+    const assertRealUserIntact = () => {
+      expect(existsSync(realUnit)).toBe(true);
+      expect(readFileSync(realUnit, "utf8")).toBe(unitContent);
+      expect(lstatSync(realLauncher).isSymbolicLink()).toBe(true);
+      expect(existsSync(realPruneLib)).toBe(true);
+      expect(existsSync(join(realState, "owned/unit"))).toBe(true);
+      expect(existsSync(join(realState, "installed"))).toBe(true);
+      expect(existsSync(join(realHome, "omastoic.service.active"))).toBe(true);
+      expect(existsSync(join(realHome, "omastoic.service.enabled"))).toBe(true);
+    };
+
+    // 1. Even with a recording systemctl stub on PATH, prune.sh refuses non-zero and preserves unit, launcher, prune.sh, and state.
+    const realLog = join(realHome, "systemctl.log");
+    s.put(realLog, "");
+    const res = await s.exec(["bash", pruneCopy], {
+      HOME: realHome,
+      XDG_CONFIG_HOME: tempShellConfig,
+      XDG_STATE_HOME: join(realHome, ".local/state"),
+      XDG_DATA_HOME: join(realHome, ".local/share"),
+      OMASTOIC_NO_SYSTEMCTL: "",
+    });
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toContain("refusing");
+    expect(readFileSync(realLog, "utf8")).toBe("");
+    assertRealUserIntact();
+
+    // 2. Isolated HOME with unset XDG_CONFIG_HOME and symlinked $HOME/.config/systemd -> realHome/.config/systemd
+    // must also refuse to delete real unit files or state.
+    const isolatedHome = join(s.home, "isolated-home-unset-xdg");
+    mkdirSync(join(isolatedHome, ".config"), { recursive: true });
+    symlinkSync(join(realConfig, "systemd"), join(isolatedHome, ".config/systemd"));
+    s.put(join(isolatedHome, ".config/omarchy/shell.json"), '{"plugins":[]}');
+    const unsetXdgRes = await s.exec(["bash", pruneCopy], {
+      HOME: isolatedHome,
+      XDG_CONFIG_HOME: "",
+      XDG_STATE_HOME: join(realHome, ".local/state"),
+      XDG_DATA_HOME: join(realHome, ".local/share"),
+      OMASTOIC_NO_SYSTEMCTL: "",
+    });
+    expect(unsetXdgRes.code).not.toBe(0);
+    expect(unsetXdgRes.stderr).toContain("refusing");
+    assertRealUserIntact();
+
+    // 3. With the refusing systemctl shim first on PATH and a guaranteed non-existent runtime path
+    // (never passing live /run/user/<current uid> or exposing /usr/bin/systemctl outside bwrap),
+    // prune.sh refuses before reaching the shim and leaves all real files intact.
+    const guardBin = join(s.home, "guard-shim-bin");
+    const guardLog = join(s.home, "guard-shim.log");
+    writeSystemctlGuard(guardBin);
+    s.put(guardLog, "");
+    const guardedRes = await s.exec(["bash", pruneCopy], {
+      PATH: `${guardBin}:${s.env.PATH}`,
+      HOME: realHome,
+      XDG_CONFIG_HOME: tempShellConfig,
+      XDG_STATE_HOME: join(realHome, ".local/state"),
+      XDG_DATA_HOME: join(realHome, ".local/share"),
+      XDG_RUNTIME_DIR: "/run/user/999999/omastoic-nonexistent",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/999999/omastoic-nonexistent/bus",
+      NODE_ENV: "",
+      BUN_ENV: "",
+      OMASTOIC_NO_SYSTEMCTL: "",
+      OMASTOIC_SYSTEMCTL_GUARD_LOG: guardLog,
+    });
+    expect(guardedRes.code).not.toBe(0);
+    expect(guardedRes.stderr).toContain("refusing");
+    expect(readFileSync(guardLog, "utf8")).toBe("");
+    assertRealUserIntact();
+  } finally {
+    s.cleanup();
+  }
+}, 20000);
+
+test("sandbox and test/harness runners strip host D-Bus and display vars and isolate XDG runtime and systemd units", () => {
+  const saved: Record<string, string | undefined> = {
+    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+    DBUS_STARTER_ADDRESS: process.env.DBUS_STARTER_ADDRESS,
+    DISPLAY: process.env.DISPLAY,
+    WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
+  };
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/99999/bus";
+  process.env.DBUS_STARTER_ADDRESS = "unix:path=/run/user/99999/bus";
+  process.env.DISPLAY = ":99";
+  process.env.WAYLAND_DISPLAY = "/run/user/99999/wayland-0";
+  const s = sandbox();
+  const iso = createIsolatedEnv({ prefix: "omastoic-strip-check-" });
+  try {
+    expect(s.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(s.env.DBUS_STARTER_ADDRESS).toBeUndefined();
+    expect(s.env.DISPLAY).toBeUndefined();
+    expect(s.env.WAYLAND_DISPLAY).toBeUndefined();
+    expect(s.env.XDG_CONFIG_HOME).toBe(s.config);
+    expect(existsSync(s.env.XDG_RUNTIME_DIR)).toBe(true);
+    expect(s.env.SYSTEMD_UNIT_PATH).toBe(join(s.config, "systemd/user"));
+
+    expect(iso.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(iso.env.DBUS_STARTER_ADDRESS).toBeUndefined();
+    expect(iso.env.DISPLAY).toBeUndefined();
+    expect(iso.env.WAYLAND_DISPLAY).toBeUndefined();
+  } finally {
+    iso.cleanup();
+    s.cleanup();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+
+  const runScript = readFileSync(join(root, "tests/run"), "utf8");
+  expect(runScript).toContain("scripts/isolate-env.sh");
+  const isolateHelper = readFileSync(join(root, "scripts/isolate-env.sh"), "utf8");
+  expect(isolateHelper).toContain("XDG_CONFIG_HOME");
+  expect(isolateHelper).toContain("XDG_RUNTIME_DIR");
+  expect(isolateHelper).toContain("unset DBUS_SESSION_BUS_ADDRESS");
+  expect(isolateHelper).toContain("refusing systemctl");
+
+  const smokeScript = readFileSync(join(root, "scripts/qml-smoke.ts"), "utf8");
+  expect(smokeScript).toContain("createIsolatedEnv");
+  expect(smokeScript).toContain("preserveWayland: true");
+  expect(smokeScript).toContain("noSystemctl: true");
 });

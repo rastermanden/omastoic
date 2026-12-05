@@ -12,6 +12,7 @@ import {
   root,
   writeQuickshellStubs,
 } from "../scripts/check-qml.ts";
+import { createIsolatedEnv } from "../scripts/isolated-env.ts";
 
 function systemQtQmlDir(): string | null {
   const dirs: string[] = [];
@@ -48,8 +49,9 @@ test("requireQmlChecks fails closed in CI and honors OMASTOIC_REQUIRE_QML overri
 
 test("check-qml fails closed when CI is set and the host shell is missing", () => {
   const emptyHost = mkdtempSync(join(tmpdir(), "omastoic-empty-host-"));
+  const isolated = createIsolatedEnv({ prefix: "omastoic-check-qml-env-", noSystemctl: true });
   try {
-    const baseEnv = { ...process.env, OMARCHY_TEST_ROOT: emptyHost };
+    const baseEnv = { ...isolated.env, OMARCHY_TEST_ROOT: emptyHost };
     delete baseEnv.OMASTOIC_REQUIRE_QML;
 
     const ciRun = Bun.spawnSync([process.execPath, join(root, "scripts/check-qml.ts")], {
@@ -72,14 +74,16 @@ test("check-qml fails closed when CI is set and the host shell is missing", () =
     expect(localRun.exitCode).toBe(0);
     expect(localRun.stdout.toString()).toContain("qml: skipped");
   } finally {
+    isolated.cleanup();
     rmSync(emptyHost, { recursive: true, force: true });
   }
 });
 
 test("QML compile test fails closed under CI=true instead of skipping green", () => {
   const emptyHost = mkdtempSync(join(tmpdir(), "omastoic-empty-host-test-"));
+  const isolated = createIsolatedEnv({ prefix: "omastoic-qml-ci-env-", noSystemctl: true });
   try {
-    const env = { ...process.env, CI: "true", OMARCHY_TEST_ROOT: emptyHost };
+    const env = { ...isolated.env, CI: "true", OMARCHY_TEST_ROOT: emptyHost };
     delete env.OMASTOIC_REQUIRE_QML;
     const run = Bun.spawnSync(
       [process.execPath, "test", join(root, "tests/qml.test.ts"), "--test-name-pattern", "compile against the host kit"],
@@ -89,6 +93,7 @@ test("QML compile test fails closed under CI=true instead of skipping green", ()
     expect(run.exitCode, combined).not.toBe(0);
     expect(combined, combined).toContain("cannot be skipped when QML checks are required");
   } finally {
+    isolated.cleanup();
     rmSync(emptyHost, { recursive: true, force: true });
   }
 });
