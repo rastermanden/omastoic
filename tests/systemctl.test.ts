@@ -828,7 +828,7 @@ test("a failed setup restart switches the Stoics off and the next healthy setup 
   const s = sandbox();
   try {
     expect((await s.cli(["setup", "--on-first", "--quiet"])).code).toBe(0);
-    const toggle = join(s.home, "toggle");
+    const toggle = s.toggle;
     expect(existsSync(toggle)).toBe(true);
     s.put(join(s.home, "omastoic.service.active"), "");
     s.put(join(s.home, "omastoic.service.enabled"), "");
