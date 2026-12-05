@@ -2384,7 +2384,7 @@ async function configure(rest: string[]): Promise<number> {
     preparedAuthor != null ||
     preparedReplace != null ||
     pendingRemoveAuthorSlug != null;
-  // Checked before the picker, so a refused run asks the person nothing first.
+  // Checked before the picker too, so a refused run asks the person nothing first.
   if (mayMutate) assertSafeInstallationBoundary();
 
   // The picker waits on a person, so it runs on an unlocked snapshot and
@@ -2659,7 +2659,13 @@ async function configure(rest: string[]): Promise<number> {
     }
     return 0;
   };
-  return mayMutate ? locked(STATE, runConfigure) : runConfigure();
+  if (!mayMutate) return runConfigure();
+  return locked(STATE, async () => {
+    // The picker ran unlocked, so a setup from another config home may have
+    // claimed the state meanwhile; under the lock no setup can move it again.
+    assertSafeInstallationBoundary();
+    return runConfigure();
+  });
 }
 
 // --- panel ---------------------------------------------------------------------
