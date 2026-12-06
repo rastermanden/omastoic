@@ -104,6 +104,8 @@ Item {
   property var missingQuoteFields: []
   property bool authorValidationError: false
   property bool quoteValidationError: false
+  property string announcedAuthorError: ""
+  property string announcedQuoteError: ""
 
   readonly property bool quoteReady: newAuthor !== "" && newCitation.trim() !== "" && newText.trim() !== ""
   readonly property bool authorReady: editingAuthorSlug !== ""
@@ -124,6 +126,36 @@ Item {
         newAuthorCitation.trim() !== "" &&
         newAuthorText.trim() !== ""
       )
+  readonly property string quoteSubmitHint: {
+    if (busy) return ""
+    let missing = []
+    if (newCitation.trim() === "") missing.push("citation")
+    if (newText.trim() === "") missing.push("text")
+    if (missing.length > 0) return quoteMissingMessage(missing)
+    if (newAuthor === "") return "Pick an author."
+    return ""
+  }
+  readonly property string authorSubmitHint: {
+    if (busy || pickingImage) return ""
+    let editing = editingAuthorSlug !== ""
+    let missing = []
+    if (editing) {
+      if (newAuthorName.trim() === "") missing.push("name")
+      let hasCite = newAuthorCitation.trim() !== ""
+      let hasWords = newAuthorText.trim() !== ""
+      if (hasCite && !hasWords) missing.push("text")
+      else if (!hasCite && hasWords) missing.push("citation")
+      if (missing.length > 0) return authorMissingMessage(missing, true)
+      if (!authorReady) return noAuthorChangesError
+      return ""
+    }
+    if (newAuthorName.trim() === "") missing.push("name")
+    if (newAuthorImage.trim() === "") missing.push("image")
+    if (newAuthorCitation.trim() === "") missing.push("citation")
+    if (newAuthorText.trim() === "") missing.push("text")
+    if (newAuthorName.trim() !== "" && newAuthorSlug.trim() === "") missing.push("slug")
+    return authorMissingMessage(missing, false)
+  }
   readonly property var preview: {
     for (let i = 0; i < samples.length; i++) {
       if (selectedAuthors.indexOf(samples[i].slug) !== -1) return samples[i]
@@ -167,7 +199,7 @@ Item {
   // 0.88 clears 4.5:1 for small text on Tokyo Night and Catppuccin Latte.
   // Placeholders stay lower so they read as hints, not as typed text.
   readonly property color quiet: Qt.rgba(ink.r, ink.g, ink.b, 0.88)
-  readonly property color hint: Qt.rgba(ink.r, ink.g, ink.b, 0.45)
+  readonly property color hint: Qt.rgba(ink.r, ink.g, ink.b, 0.38)
   // The roster dates sit on the selected-row accent wash (0.16). `quiet` at
   // 0.88 drops below 4.5:1 over that wash in Catppuccin Latte, so the dates get
   // a stronger ink that still reads quieter than the author's name.
@@ -194,6 +226,8 @@ Item {
     missingQuoteFields = []
     authorValidationError = false
     quoteValidationError = false
+    announcedAuthorError = ""
+    announcedQuoteError = ""
     pendingApplyNotice = ""
     rotationNotice = ""
     editingAuthorSlug = ""
@@ -236,6 +270,8 @@ Item {
     missingQuoteFields = []
     authorValidationError = false
     quoteValidationError = false
+    announcedAuthorError = ""
+    announcedQuoteError = ""
     confirmRemoveAuthor = ""
     editingAuthorPortrait = ""
     customAuthorSlug = ""
@@ -249,6 +285,8 @@ Item {
     missingQuoteFields = []
     authorValidationError = false
     quoteValidationError = false
+    announcedAuthorError = ""
+    announcedQuoteError = ""
   }
 
   function clearNoChangeAuthorError() {
@@ -256,6 +294,7 @@ Item {
       error = ""
       errorScope = ""
       authorValidationError = false
+      announcedAuthorError = ""
     }
   }
 
@@ -267,25 +306,127 @@ Item {
     return missingQuoteFields.indexOf(key) !== -1
   }
 
-  function clearMissingAuthorField(key) {
-    if (missingAuthorFields.indexOf(key) === -1) return
-    let next = missingAuthorFields.filter(function(item) { return item !== key })
+  function authorFieldLabel(key) {
+    if (key === "name") return "Name"
+    if (key === "image") return "Portrait image"
+    if (key === "citation") return "Citation"
+    if (key === "text") return "Quote"
+    if (key === "slug") return "Author id"
+    return ""
+  }
+
+  function quoteFieldLabel(key) {
+    if (key === "citation") return "Citation"
+    if (key === "text") return "Quote"
+    return ""
+  }
+
+  function authorMissingMessage(keys, editing) {
+    if (!keys || keys.length === 0) return ""
+    if (editing) {
+      if (keys.length === 1 && keys[0] === "text") return "Fill in Quote to match the citation."
+      if (keys.length === 1 && keys[0] === "citation") return "Fill in Citation to match the quote."
+    } else if (keys.length === 1 && keys[0] === "slug") {
+      return "Use letters or numbers in the name, or set an Author id under Advanced."
+    }
+    let labels = []
+    for (let i = 0; i < keys.length; i++) {
+      let label = authorFieldLabel(keys[i])
+      if (label !== "") labels.push(label)
+    }
+    return labels.length > 0 ? ("Fill in " + joinFieldList(labels) + ".") : ""
+  }
+
+  function quoteMissingMessage(keys) {
+    if (!keys || keys.length === 0) return ""
+    let labels = []
+    for (let i = 0; i < keys.length; i++) {
+      let label = quoteFieldLabel(keys[i])
+      if (label !== "") labels.push(label)
+    }
+    return labels.length > 0 ? ("Fill in " + joinFieldList(labels) + ".") : ""
+  }
+
+  function currentMissingAuthorFields() {
+    let missing = []
+    if (editingAuthorSlug !== "") {
+      if (newAuthorName.trim() === "") missing.push("name")
+      let hasCite = newAuthorCitation.trim() !== ""
+      let hasWords = newAuthorText.trim() !== ""
+      if (hasCite && !hasWords) missing.push("text")
+      else if (!hasCite && hasWords) missing.push("citation")
+      return missing
+    }
+    if (newAuthorName.trim() === "") missing.push("name")
+    if (newAuthorImage.trim() === "") missing.push("image")
+    if (newAuthorCitation.trim() === "") missing.push("citation")
+    if (newAuthorText.trim() === "") missing.push("text")
+    if (newAuthorName.trim() !== "" && newAuthorSlug.trim() === "") missing.push("slug")
+    return missing
+  }
+
+  function currentMissingQuoteFields() {
+    let missing = []
+    if (newCitation.trim() === "") missing.push("citation")
+    if (newText.trim() === "") missing.push("text")
+    return missing
+  }
+
+  function announceAuthorFormError(msg) {
+    announcedAuthorError = ""
+    announcedAuthorError = msg
+    errorScope = "author"
+    error = msg
+  }
+
+  function announceQuoteFormError(msg) {
+    announcedQuoteError = ""
+    announcedQuoteError = msg
+    errorScope = "quote"
+    error = msg
+  }
+
+  function syncAuthorValidationError() {
+    if (errorScope !== "author") return
+    if (!authorValidationError) {
+      if (error !== "" && !authorReady) {
+        error = ""
+        errorScope = ""
+        announcedAuthorError = ""
+      }
+      return
+    }
+    let next = currentMissingAuthorFields()
     missingAuthorFields = next
-    if (next.length === 0 && authorValidationError && errorScope === "author") {
+    if (next.length === 0) {
       error = ""
       errorScope = ""
       authorValidationError = false
+      announcedAuthorError = ""
+    } else {
+      error = authorMissingMessage(next, editingAuthorSlug !== "")
     }
   }
 
-  function clearMissingQuoteField(key) {
-    if (missingQuoteFields.indexOf(key) === -1) return
-    let next = missingQuoteFields.filter(function(item) { return item !== key })
+  function syncQuoteValidationError() {
+    if (errorScope !== "quote") return
+    if (!quoteValidationError) {
+      if (error !== "" && !quoteReady) {
+        error = ""
+        errorScope = ""
+        announcedQuoteError = ""
+      }
+      return
+    }
+    let next = currentMissingQuoteFields()
     missingQuoteFields = next
-    if (next.length === 0 && quoteValidationError && errorScope === "quote") {
+    if (next.length === 0) {
       error = ""
       errorScope = ""
       quoteValidationError = false
+      announcedQuoteError = ""
+    } else {
+      error = quoteMissingMessage(next)
     }
   }
 
@@ -772,6 +913,8 @@ Item {
     missingQuoteFields = []
     authorValidationError = false
     quoteValidationError = false
+    announcedAuthorError = ""
+    announcedQuoteError = ""
     pendingApplyNotice = ""
     rotationNotice = ""
     notice = "Loading…"
@@ -820,7 +963,10 @@ Item {
       } else {
         errorScope = ""
       }
-      error = failed ? plainError(run.stderr, fallback) : "Could not read the settings."
+      let nextError = failed ? plainError(run.stderr, fallback) : "Could not read the settings."
+      if (errorScope === "author") announceAuthorFormError(nextError)
+      else if (errorScope === "quote") announceQuoteFormError(nextError)
+      else error = nextError
       let slugCollision = errorScope === "author" && editingAuthorSlug === "" && /\b(?:slug|bundled author|already exists|reserved)\b/i.test(error)
       if (slugCollision) {
         authorAdvancedOpen = true
@@ -846,6 +992,8 @@ Item {
     } else {
       error = ""
       errorScope = ""
+      announcedAuthorError = ""
+      announcedQuoteError = ""
       if (saving) {
         if (pendingApplyNotice !== "") {
           rotationNotice = pendingApplyNotice
@@ -1112,6 +1260,7 @@ Item {
     quoteOpen = false
     missingQuoteFields = []
     quoteValidationError = false
+    announcedQuoteError = ""
     error = ""
     errorScope = ""
     if (wasOpen) restoreFormReturnY(function() { root.focusAfterFormClose("quote-opener", "") })
@@ -1121,24 +1270,20 @@ Item {
   function addQuote() {
     if (!root.quoteOpen || root.busy) return
     let missingKeys = []
-    let missingLabels = []
     let firstMissingField = null
     if (newCitation.trim() === "") {
       missingKeys.push("citation")
-      missingLabels.push("Citation")
       if (!firstMissingField) firstMissingField = citationField
     }
     if (newText.trim() === "") {
       missingKeys.push("text")
-      missingLabels.push("Quote")
       if (!firstMissingField) firstMissingField = textField
     }
     if (missingKeys.length > 0) {
       notice = ""
       missingQuoteFields = missingKeys
       quoteValidationError = true
-      errorScope = "quote"
-      error = "Fill in " + joinFieldList(missingLabels) + "."
+      announceQuoteFormError(quoteMissingMessage(missingKeys))
       root.revealAfterLayout(quoteForm, quoteErrorText, quoteSubmitRow, firstMissingField)
       return
     }
@@ -1146,8 +1291,7 @@ Item {
       notice = ""
       missingQuoteFields = []
       quoteValidationError = false
-      errorScope = "quote"
-      error = "Pick an author."
+      announceQuoteFormError("Pick an author.")
       root.revealAfterLayout(quoteForm, quoteErrorText, quoteSubmitRow)
       return
     }
@@ -1168,6 +1312,7 @@ Item {
     authorListHint = ""
     missingAuthorFields = []
     authorValidationError = false
+    announcedAuthorError = ""
     if (authorOpen && editingAuthorSlug === "") {
       closeAuthorForm()
       return
@@ -1176,6 +1321,7 @@ Item {
     quoteOpen = false
     missingQuoteFields = []
     quoteValidationError = false
+    announcedQuoteError = ""
     editingAuthorSlug = ""
     editingAuthorOrigName = ""
     editingAuthorOrigDates = ""
@@ -1203,6 +1349,7 @@ Item {
     authorListHint = ""
     missingAuthorFields = []
     authorValidationError = false
+    announcedAuthorError = ""
     if (authorOpen && editingAuthorSlug === author.slug) {
       closeAuthorForm()
       return
@@ -1211,6 +1358,7 @@ Item {
     quoteOpen = false
     missingQuoteFields = []
     quoteValidationError = false
+    announcedQuoteError = ""
     editingAuthorSlug = author.slug
     editingAuthorOrigName = author.name
     editingAuthorOrigDates = author.dates
@@ -1237,6 +1385,7 @@ Item {
     authorAdvancedOpen = false
     missingAuthorFields = []
     authorValidationError = false
+    announcedAuthorError = ""
     error = ""
     errorScope = ""
     editingAuthorSlug = ""
@@ -1255,25 +1404,24 @@ Item {
   function submitAuthor() {
     if (!root.authorOpen || root.busy || root.pickingImage) return
     if (editingAuthorSlug !== "") {
-      if (newAuthorName.trim() === "") {
-        notice = ""
-        missingAuthorFields = ["name"]
-        authorValidationError = true
-        errorScope = "author"
-        error = "Fill in Name."
-        root.revealAfterLayout(authorForm, authorNameField, null, authorNameField)
-        return
-      }
       let hasCite = newAuthorCitation.trim() !== ""
       let hasWords = newAuthorText.trim() !== ""
+      let editMissingKeys = []
+      let firstEditMissing = null
+      if (newAuthorName.trim() === "") {
+        editMissingKeys.push("name")
+        if (!firstEditMissing) firstEditMissing = authorNameField
+      }
       if (hasCite !== hasWords) {
+        editMissingKeys.push(hasCite ? "text" : "citation")
+        if (!firstEditMissing) firstEditMissing = hasCite ? authorTextField : authorCitationField
+      }
+      if (editMissingKeys.length > 0) {
         notice = ""
-        let missingField = hasCite ? authorTextField : authorCitationField
-        missingAuthorFields = [hasCite ? "text" : "citation"]
+        missingAuthorFields = editMissingKeys
         authorValidationError = true
-        errorScope = "author"
-        error = hasCite ? "Fill in Quote to match the citation." : "Fill in Citation to match the quote."
-        root.revealAfterLayout(authorForm, missingField, null, missingField)
+        announceAuthorFormError(authorMissingMessage(editMissingKeys, true))
+        root.revealAfterLayout(authorForm, firstEditMissing, null, firstEditMissing)
         return
       }
       let patch = { slug: editingAuthorSlug }
@@ -1299,8 +1447,7 @@ Item {
         notice = ""
         missingAuthorFields = []
         authorValidationError = false
-        errorScope = "author"
-        error = noAuthorChangesError
+        announceAuthorFormError(noAuthorChangesError)
         return
       }
       missingAuthorFields = []
@@ -1311,31 +1458,25 @@ Item {
       return
     }
     let missingKeys = []
-    let missingLabels = []
     let firstMissingField = null
     if (newAuthorName.trim() === "") {
       missingKeys.push("name")
-      missingLabels.push("Name")
       if (!firstMissingField) firstMissingField = authorNameField
     }
     if (newAuthorImage.trim() === "") {
       missingKeys.push("image")
-      missingLabels.push("Portrait image")
       if (!firstMissingField) firstMissingField = authorImageField
     }
     if (newAuthorCitation.trim() === "") {
       missingKeys.push("citation")
-      missingLabels.push("Citation")
       if (!firstMissingField) firstMissingField = authorCitationField
     }
     if (newAuthorText.trim() === "") {
       missingKeys.push("text")
-      missingLabels.push("Quote")
       if (!firstMissingField) firstMissingField = authorTextField
     }
     if (newAuthorName.trim() !== "" && newAuthorSlug.trim() === "") {
       missingKeys.push("slug")
-      missingLabels.push("Author id")
       authorAdvancedOpen = true
       if (!firstMissingField) firstMissingField = authorSlugField
     }
@@ -1343,10 +1484,7 @@ Item {
       notice = ""
       missingAuthorFields = missingKeys
       authorValidationError = true
-      errorScope = "author"
-      error = (missingKeys.length === 1 && missingKeys[0] === "slug")
-        ? "Use letters or numbers in the name, or set an Author id under Advanced."
-        : ("Fill in " + joinFieldList(missingLabels) + ".")
+      announceAuthorFormError(authorMissingMessage(missingKeys, false))
       if (firstMissingField === authorSlugField) {
         root.revealAfterLayout(authorForm, advancedFields, authorSlugField, authorSlugField)
       } else {
@@ -1397,10 +1535,12 @@ Item {
     property string label: ""
     property string sizeLabel: ""
     property string accessibleName: ""
+    property string disabledHint: ""
     property Item revealLabel: null
     property bool picked: false
     property bool destructive: false
     property bool available: true
+    property bool focusWhenUnavailable: false
     property bool tabFocusable: true
     property bool keepsRemoveConfirm: false
     readonly property bool buttonFocused: inner.activeFocus
@@ -1408,7 +1548,6 @@ Item {
     signal focusLost()
     implicitWidth: Math.max(labelText.implicitWidth, sizeProbe.implicitWidth) + Style.space(28)
     implicitHeight: labelText.implicitHeight + Style.space(16)
-    opacity: available ? 1 : 0.45
     // Do not name this `focus`. Item already has a `focus` property, and a
     // method of the same name does not shadow it, so `.focus()` would throw.
     function takeFocus() { inner.forceActiveFocus() }
@@ -1426,23 +1565,38 @@ Item {
     Button {
       id: inner
       anchors.fill: parent
+      opacity: host.available ? 1 : 0.45
       text: ""
       selected: false
-      enabled: host.available
+      enabled: host.available || host.focusWhenUnavailable
       focusable: true
-      activeFocusOnTab: host.tabFocusable && host.available
+      activeFocusOnTab: host.tabFocusable && (host.available || host.focusWhenUnavailable)
       bordered: true
       foreground: root.ink
       accent: host.destructive ? Commons.Color.urgent : Commons.Color.accent
       Accessible.role: Accessible.Button
       Accessible.name: host.accessibleName !== "" ? host.accessibleName : host.label
+      Accessible.description: !host.available
+        ? (host.disabledHint !== ""
+            ? ("Disabled. " + host.disabledHint)
+            : (host.focusWhenUnavailable ? "Disabled." : ""))
+        : ""
       Accessible.onPressAction: {
-        if (!host.available) return
+        if (!host.available) {
+          if (host.focusWhenUnavailable && host.disabledHint !== "") {
+            inner.Accessible.announce(host.disabledHint, Accessible.Polite)
+          }
+          return
+        }
         inner.forceActiveFocus()
         inner.clicked()
       }
       onClicked: {
         if (!host.keepsRemoveConfirm) root.confirmRemoveAuthor = ""
+        if (!host.available) {
+          if (host.disabledHint !== "") inner.Accessible.announce(host.disabledHint, Accessible.Polite)
+          return
+        }
         host.activated()
       }
       onActiveFocusChanged: {
@@ -1456,6 +1610,7 @@ Item {
       anchors.margins: -2
       z: 1
       enabled: false
+      opacity: (!host.available && !inner.activeFocus) ? 0.45 : 1
       color: host.destructive
         ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.20)
         : (host.picked
@@ -1469,6 +1624,7 @@ Item {
       id: labelText
       z: 3
       anchors.centerIn: parent
+      opacity: host.available ? 1 : 0.45
       width: Math.min(implicitWidth, Math.max(0, host.width - Style.space(16)))
       horizontalAlignment: Text.AlignHCenter
       elide: Text.ElideRight
@@ -1483,6 +1639,7 @@ Item {
       z: 4
       enabled: !host.available
       hoverEnabled: true
+      acceptedButtons: Qt.AllButtons
       onClicked: if (!host.keepsRemoveConfirm) root.confirmRemoveAuthor = ""
     }
   }
@@ -2458,9 +2615,10 @@ Item {
                   foreground: root.ink
                   onTextChanged: {
                     root.newCitation = text
-                    if (text.trim() !== "") root.clearMissingQuoteField("citation")
+                    root.syncQuoteValidationError()
                   }
                   Keys.onReturnPressed: root.addQuote()
+                  Keys.onEnterPressed: root.addQuote()
                   onActiveFocusChanged: if (activeFocus) root.reveal(citationField, quoteCitationLabel)
                 }
                 Rectangle {
@@ -2492,7 +2650,7 @@ Item {
                 invalid: root.isQuoteFieldMissing("text")
                 onTextChanged: {
                   root.newText = text
-                  if (text.trim() !== "") root.clearMissingQuoteField("text")
+                  root.syncQuoteValidationError()
                 }
                 onSubmitted: if (!root.busy) root.addQuote()
               }
@@ -2525,8 +2683,21 @@ Item {
                 wrapMode: Text.WordWrap
                 Accessible.role: Accessible.AlertMessage
                 Accessible.name: text
-                readonly property string announcedText: root.opened && visible ? text : ""
+                readonly property string announcedText: root.opened && visible ? root.announcedQuoteError : ""
                 onAnnouncedTextChanged: if (announcedText !== "") Accessible.announce(announcedText, Accessible.Assertive)
+              }
+              Text {
+                id: quoteFormHintText
+                objectName: "quoteFormHintText"
+                width: parent.width
+                visible: !quoteErrorText.visible && root.quoteSubmitHint !== ""
+                text: root.quoteSubmitHint
+                color: root.quiet
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
               }
               Row {
                 id: quoteSubmitRow
@@ -2534,7 +2705,9 @@ Item {
                 RingButton {
                   id: quoteSubmitButton
                   label: "Add quote"
-                  available: !root.busy
+                  available: !root.busy && root.quoteReady
+                  focusWhenUnavailable: true
+                  disabledHint: root.quoteSubmitHint
                   onActivated: root.addQuote()
                 }
                 RingButton {
@@ -2586,14 +2759,13 @@ Item {
                   onTextChanged: {
                     root.newAuthorName = text
                     root.clearNoChangeAuthorError()
-                    if (text.trim() !== "") root.clearMissingAuthorField("name")
-                    if (root.derivedAuthorSlug !== "" || root.customAuthorSlug.trim() !== "") {
-                      root.clearMissingAuthorField("slug")
-                    }
                     if (root.editingAuthorSlug === "" && text.trim() !== "" && root.derivedAuthorSlug === "" && root.customAuthorSlug.trim() === "") {
                       root.authorAdvancedOpen = true
                     }
+                    root.syncAuthorValidationError()
                   }
+                  Keys.onReturnPressed: root.submitAuthor()
+                  Keys.onEnterPressed: root.submitAuthor()
                   onActiveFocusChanged: if (activeFocus) root.reveal(authorNameField, authorNameLabel)
                 }
                 Rectangle {
@@ -2633,7 +2805,10 @@ Item {
                   onTextChanged: {
                     root.newAuthorDates = text
                     root.clearNoChangeAuthorError()
+                    root.syncAuthorValidationError()
                   }
+                  Keys.onReturnPressed: root.submitAuthor()
+                  Keys.onEnterPressed: root.submitAuthor()
                   onActiveFocusChanged: if (activeFocus) root.reveal(authorDatesField, authorDatesLabel)
                 }
                 Rectangle {
@@ -2678,13 +2853,15 @@ Item {
                     onTextChanged: {
                       root.newAuthorImage = text
                       root.clearNoChangeAuthorError()
-                      if (text.trim() !== "") root.clearMissingAuthorField("image")
+                      root.syncAuthorValidationError()
                       if (root.notice === root.pickerUnavailableNotice || root.notice === root.pickerUnsupportedNotice) {
                         root.clearPickerNotice()
                         if (activeFocus) root.reveal(authorImageField, authorImageLabel)
                       }
                       root.schedulePortraitPreview(text, false)
                     }
+                    Keys.onReturnPressed: root.submitAuthor()
+                    Keys.onEnterPressed: root.submitAuthor()
                     onActiveFocusChanged: if (activeFocus) root.reveal(authorImageField, authorImageLabel)
                   }
                   Rectangle {
@@ -2798,9 +2975,10 @@ Item {
                   onTextChanged: {
                     root.newAuthorCitation = text
                     root.clearNoChangeAuthorError()
-                    if (text.trim() !== "") root.clearMissingAuthorField("citation")
-                    else if (root.editingAuthorSlug !== "" && root.newAuthorText.trim() === "") root.clearMissingAuthorField("text")
+                    root.syncAuthorValidationError()
                   }
+                  Keys.onReturnPressed: root.submitAuthor()
+                  Keys.onEnterPressed: root.submitAuthor()
                   onActiveFocusChanged: if (activeFocus) root.reveal(authorCitationField, authorCitationLabel)
                 }
                 Rectangle {
@@ -2833,8 +3011,7 @@ Item {
                 onTextChanged: {
                   root.newAuthorText = text
                   root.clearNoChangeAuthorError()
-                  if (text.trim() !== "") root.clearMissingAuthorField("text")
-                  else if (root.editingAuthorSlug !== "" && root.newAuthorCitation.trim() === "") root.clearMissingAuthorField("citation")
+                  root.syncAuthorValidationError()
                 }
                 onSubmitted: if (!root.busy) root.submitAuthor()
               }
@@ -2909,8 +3086,10 @@ Item {
                     foreground: root.ink
                     onTextChanged: {
                       root.customAuthorSlug = text
-                      if (text.trim() !== "") root.clearMissingAuthorField("slug")
+                      root.syncAuthorValidationError()
                     }
+                    Keys.onReturnPressed: root.submitAuthor()
+                    Keys.onEnterPressed: root.submitAuthor()
                     onActiveFocusChanged: if (activeFocus) root.reveal(authorSlugField, authorSlugLabel)
                   }
                   Rectangle {
@@ -3044,8 +3223,22 @@ Item {
             wrapMode: Text.WordWrap
             Accessible.role: Accessible.AlertMessage
             Accessible.name: text
-            readonly property string announcedText: root.opened && visible ? text : ""
+            readonly property string announcedText: root.opened && visible ? root.announcedAuthorError : ""
             onAnnouncedTextChanged: if (announcedText !== "") Accessible.announce(announcedText, Accessible.Assertive)
+          }
+
+          Text {
+            id: authorFormHintText
+            objectName: "authorFormHintText"
+            width: parent.width
+            visible: !authorErrorText.visible && root.authorSubmitHint !== ""
+            text: root.authorSubmitHint
+            color: root.quiet
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
           }
 
           Row {
@@ -3055,7 +3248,9 @@ Item {
             RingButton {
               id: authorSubmitButton
               label: root.editingAuthorSlug !== "" ? "Save changes" : "Add author"
-              available: !root.busy && !root.pickingImage
+              available: !root.busy && !root.pickingImage && root.authorReady
+              focusWhenUnavailable: true
+              disabledHint: root.authorSubmitHint
               onActivated: root.submitAuthor()
             }
             RingButton {

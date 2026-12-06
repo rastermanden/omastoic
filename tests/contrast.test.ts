@@ -45,7 +45,7 @@ test("small panel text stays at 4.5:1, dates hold over the selected-row wash, an
   // Dates sit over the tint, so they read stronger than the other quiet text
   // but still quieter than the author's name. Placeholders stay the faintest.
   expect(hint).toBeGreaterThan(0);
-  expect(hint).toBeLessThanOrEqual(0.5);
+  expect(hint).toBeLessThanOrEqual(0.4);
   expect(quiet).toBeGreaterThan(hint);
   expect(dates).toBeGreaterThan(quiet);
   expect(dates).toBeLessThan(1);
@@ -55,9 +55,13 @@ test("small panel text stays at 4.5:1, dates hold over the selected-row wash, an
 
   for (const [name, theme] of Object.entries(themes)) {
     expect(contrast(mix(theme.ink, theme.background, quiet), theme.background), name).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(mix(theme.ink, theme.background, 1), theme.background), `${name} typed`).toBeGreaterThan(
-      contrast(mix(theme.ink, theme.background, hint), theme.background),
+    const focusedFieldFill = mix(theme.ink, theme.background, 0.08);
+    const placeholderContrast = contrast(mix(theme.ink, focusedFieldFill, hint), focusedFieldFill);
+    expect(contrast(mix(theme.ink, focusedFieldFill, 1), focusedFieldFill), `${name} typed`).toBeGreaterThan(
+      placeholderContrast,
     );
+    expect(placeholderContrast, `${name} placeholder readable`).toBeGreaterThanOrEqual(1.7);
+    expect(placeholderContrast, `${name} placeholder fainter than body`).toBeLessThan(3.0);
     const fill = mix(theme.accent, theme.background, chip);
     expect(contrast(theme.ink, fill), `${name} selected chip`).toBeGreaterThanOrEqual(4.5);
     const urgentFill = mix(theme.urgent, theme.background, urgentChip);
