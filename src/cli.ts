@@ -22,7 +22,7 @@ import { atomicWrite, digest, locked, OwnedFiles } from "./files.ts";
 import { createBrandingSlot, ownsBranding as slotOwnsBranding, preserveDisplaced as slotPreserveDisplaced, rememberWrite as slotRememberWrite, restoreSlot as slotRestoreSlot, standAside as slotStandAside, writeSlot } from "./branding.ts";
 import { dirname, join } from "node:path";
 import { AUTHOR_SLUG, cellWidth, compose, indexBundled, indexCustom, loadArt, normalizeAuthorDates, parseAuthors, parseQuotes, pick, canonicalQuoteId, truncateCells, wrap, type Author, type BundledQuote, type Quote } from "./canvas.ts";
-import { headerPortraitLayout, padPortrait, panelPreviewPortrait, PORTRAIT_COLS, PORTRAIT_ROWS, portraitDownscale, previewPortraitLayout, transcodePortrait } from "./portrait.ts";
+import { headerPortraitLayout, padPortrait, panelPreviewPortrait, PORTRAIT_COLS, PORTRAIT_ROWS, portraitDownscale, previewPortraitLayout, rowThumb, rowThumbLayout, transcodePortrait } from "./portrait.ts";
 import { pickPortraitImage, PORTRAIT_PICKER_EXIT } from "./file-picker.ts";
 import { screensaverIsRunning, screensaverWatcher, screensaverSize, screensaverWindowEvents, waitForLiveGrid } from "./hyprland.ts";
 import {
@@ -425,8 +425,9 @@ const standAside = (): void => slotStandAside(brandingSlot);
 async function renderQuote(
   size?: { cols: number; rows: number },
   forced?: Quote,
+  book?: Quote[],
 ): Promise<{ text: string; quote: Quote; recent: number[] }> {
-  const quotes = await quoteBook();
+  const quotes = book ?? (await quoteBook());
   if (!quotes.length) throw new Error("the quote book is empty");
 
   const chosen = forced ? { quote: forced, recent: await recent() } : pick(quotes, await recent());
@@ -2702,9 +2703,11 @@ async function panelState(notice = ""): Promise<string> {
       citation: quote?.citation ?? "",
       text: quote?.text ?? "",
       portrait: padPortrait(portraitDownscale(block, header.rows, header.cols), header.rows, header.cols),
+      thumb: rowThumb(block),
       fullPortrait: panelPreviewPortrait(block),
     });
   }
+  const thumb = rowThumbLayout();
   return JSON.stringify(
     {
       settings,
@@ -2725,6 +2728,10 @@ async function panelState(notice = ""): Promise<string> {
       portraitLine: header.cellHeight,
       portraitWidth: header.width,
       portraitHeight: header.height,
+      thumbFont: thumb.fontPx,
+      thumbLine: thumb.cellHeight,
+      thumbWidth: thumb.width,
+      thumbHeight: thumb.height,
       previewPortraitFont: previewLayout.fontPx,
       previewPortraitLine: previewLayout.cellHeight,
       customQuotes: custom.quotes.length,
@@ -2781,6 +2788,50 @@ async function panelPreviewPortraitCommand(raw: string): Promise<number> {
     }),
   );
   return 0;
+}
+
+/** Read-only screensaver canvas for the panel header. Same text as `omastoic show` for this grid. */
+async function panelPreviewCanvas(raw: string): Promise<number> {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    payload = null;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    console.error("omastoic: panel preview-canvas expects a JSON object");
+    return 1;
+  }
+  const body = payload as Record<string, unknown>;
+  const cols = body.cols;
+  const rows = body.rows;
+  if ((cols !== undefined || rows !== undefined) && (!Number.isInteger(cols) || !Number.isInteger(rows) || (cols as number) < 1 || (rows as number) < 1)) {
+    console.error("omastoic: panel preview-canvas expects positive integer cols and rows");
+    return 1;
+  }
+  const size = cols !== undefined && rows !== undefined ? { cols: cols as number, rows: rows as number } : undefined;
+  let book: Quote[] | undefined;
+  if (body.authors !== undefined) {
+    if (!Array.isArray(body.authors) || body.authors.some((slug) => typeof slug !== "string" || !AUTHOR_SLUG.test(slug))) {
+      console.error("omastoic: panel preview-canvas expects authors to be a list of slugs");
+      return 1;
+    }
+    const settings = await config();
+    const bundled = await bundledBook();
+    const custom = indexCustom(await customQuotes());
+    book = inRotation(bundled, custom, { ...settings, authors: body.authors }).quotes;
+  }
+  const grid = size ?? await screensaverSize({ remember: false });
+  try {
+    const drawn = book
+      ? await renderQuote({ cols: grid.cols, rows: grid.rows }, undefined, book)
+      : { text: await render({ cols: grid.cols, rows: grid.rows }, false) };
+    console.log(JSON.stringify({ canvas: drawn.text, cols: grid.cols, rows: grid.rows }));
+    return 0;
+  } catch (error) {
+    console.error(`omastoic: ${(error as Error).message}`);
+    return 1;
+  }
 }
 
 /** Drop one custom row and renumber the ids that settings still name. */
@@ -3606,11 +3657,12 @@ function commandUsage(rawCommand: string, styled = false): string | null {
       ].join("\n");
     case "panel":
       return [
-        heading("omastoic panel state | omastoic panel apply '<json>' | omastoic panel size '<json>' | omastoic panel pick-image | omastoic panel preview-portrait '<json>'"),
+        heading("omastoic panel state | omastoic panel apply '<json>' | omastoic panel size '<json>' | omastoic panel pick-image | omastoic panel preview-portrait '<json>' | omastoic panel preview-canvas ['<json>']"),
         "",
         "Read or update settings, save panel size, pick an image, or render a",
-        "read-only portrait preview for the Quickshell settings panel. Reads JSON",
-        "from the argument or stdin on apply, size, or preview-portrait.",
+        "read-only portrait or screensaver canvas for the Quickshell settings",
+        "panel. Reads JSON from the argument or stdin on apply, size,",
+        "preview-portrait, or preview-canvas.",
       ].join("\n");
     case "render-png":
       return [
@@ -3785,6 +3837,14 @@ async function main(): Promise<number> {
         }
         return panelPreviewPortraitCommand(raw);
       }
+      if (action === "preview-canvas") {
+        const raw = rest[1] ?? (process.stdin.isTTY ? "{}" : await Bun.stdin.text());
+        if (!raw.trim()) {
+          console.error("omastoic: panel preview-canvas expects a JSON object as an argument or on stdin");
+          return 1;
+        }
+        return panelPreviewCanvas(raw);
+      }
       if (action === "pick-image") {
         const picked = await pickPortraitImage({
           home: HOME,
@@ -3804,7 +3864,7 @@ async function main(): Promise<number> {
         console.error(`omastoic: ${picked.reason}`);
         return PORTRAIT_PICKER_EXIT.UNAVAILABLE;
       }
-      console.error("usage: omastoic panel state | omastoic panel apply '<json>' | omastoic panel size '<json>' | omastoic panel pick-image | omastoic panel preview-portrait '<json>'");
+      console.error("usage: omastoic panel state | omastoic panel apply '<json>' | omastoic panel size '<json>' | omastoic panel pick-image | omastoic panel preview-portrait '<json>' | omastoic panel preview-canvas ['<json>']");
       return 1;
     }
     case "ui": {

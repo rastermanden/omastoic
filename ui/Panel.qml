@@ -28,6 +28,15 @@ Item {
   property var samples: []
   property int portraitFont: 8
   property real portraitLine: 11.2
+  property int thumbFont: 5
+  property real thumbLine: 7
+  property real thumbWidth: 28
+  property real thumbHeight: 28
+  property string canvasText: ""
+  property string canvasError: ""
+  property bool canvasLoading: false
+  property int canvasRequestId: 0
+  property var activeCanvasProcess: null
   property int previewPortraitFont: 6
   property real previewPortraitLine: 8.4
   property var custom: []
@@ -83,6 +92,7 @@ Item {
   readonly property string statusText: errorShownInStatus ? error : notice
 
   property var selectedAuthors: []
+  onSelectedAuthorsChanged: if (opened && !adopting) scheduleCanvasPreview()
   property var committedAuthors: []
   property int interval: 60
   property int committedInterval: 60
@@ -145,7 +155,8 @@ Item {
   readonly property string editingAuthorHeading: hasDuplicateAuthorName(editingAuthorOrigName)
     ? (editingAuthorOrigName + " (" + editingAuthorSlug + ")")
     : editingAuthorOrigName
-  readonly property bool hasPortrait: preview !== null && /[^\s\u2800]/.test(String(preview.portrait || ""))
+  readonly property string canvasPreviewText: canvasError !== "" ? canvasError : (canvasText !== "" ? canvasText : (canvasLoading ? "Rendering preview…" : ""))
+  readonly property color canvasPreviewColor: canvasError !== "" ? Commons.Color.urgent : (canvasText !== "" ? root.ink : root.quiet)
   readonly property string displayedAuthorPortrait: newAuthorImage.trim() !== ""
     ? portraitPreviewArt
     : (editingAuthorSlug !== "" ? editingAuthorPortrait : "")
@@ -223,6 +234,7 @@ Item {
     applyTimer.stop()
     cancelImagePick()
     clearPortraitPreview()
+    cancelCanvasPreview()
     clearPickerNotice()
     clearRotationNotice()
     pendingApplyNotice = ""
@@ -471,6 +483,100 @@ Item {
     portraitPreviewSource = ""
     portraitPreviewArt = ""
     portraitPreviewError = ""
+  }
+
+  function sameSlugSet(left, right) {
+    if (!left || !right || left.length !== right.length) return false
+    for (let i = 0; i < left.length; i++) {
+      if (right.indexOf(left[i]) === -1) return false
+    }
+    return true
+  }
+
+  function canvasPreviewPayload() {
+    var saved = settings && settings.authors instanceof Array ? settings.authors : []
+    var baseline = saved.length ? saved : samples.map(function(author) { return author.slug })
+    // Omit authors when the pick matches saved settings, so this is the same
+    // render() call `omastoic show --cols C --rows R` makes for the live grid.
+    if (sameSlugSet(selectedAuthors, baseline)) return {}
+    return { authors: selectedAuthors.slice() }
+  }
+
+  function cancelCanvasPreview() {
+    canvasPreviewTimer.stop()
+    canvasRequestId++
+    canvasLoading = false
+    let proc = activeCanvasProcess
+    activeCanvasProcess = null
+    if (proc) {
+      proc.cancelled = true
+      proc.running = false
+    }
+  }
+
+  function scheduleCanvasPreview() {
+    if (!opened) return
+    if (!selectedAuthors.length) {
+      cancelCanvasPreview()
+      canvasText = ""
+      canvasError = ""
+      return
+    }
+    canvasPreviewTimer.restart()
+  }
+
+  function runCanvasPreview() {
+    canvasPreviewTimer.stop()
+    if (!opened || !selectedAuthors.length) {
+      cancelCanvasPreview()
+      return
+    }
+    if (activeCanvasProcess) {
+      let prev = activeCanvasProcess
+      activeCanvasProcess = null
+      prev.cancelled = true
+      prev.running = false
+    }
+    canvasRequestId++
+    let reqId = canvasRequestId
+    canvasError = ""
+    canvasLoading = canvasText === ""
+    let proc = canvasPreviewProcessComponent.createObject(root, {
+      requestId: reqId,
+      command: [command, "panel", "preview-canvas", JSON.stringify(canvasPreviewPayload())],
+    })
+    if (!proc) {
+      canvasLoading = false
+      canvasError = "Could not render the preview."
+      return
+    }
+    activeCanvasProcess = proc
+    proc.running = true
+  }
+
+  function settleCanvasPreview(proc) {
+    if (!proc || proc.settled) return
+    if (!proc.processExited || proc.streamsLeft > 0) return
+    proc.settled = true
+    if (activeCanvasProcess === proc) activeCanvasProcess = null
+    let isCurrent = proc.requestId === canvasRequestId
+    let exitStatus = proc.exitStatus
+    let stdoutText = proc.stdoutText
+    let stderrText = proc.stderrText
+    proc.destroy()
+    if (!isCurrent || !opened) return
+    canvasLoading = false
+    if (exitStatus === 0) {
+      let parsed
+      try { parsed = JSON.parse(String(stdoutText || "")) }
+      catch (failure) { parsed = null }
+      if (parsed && typeof parsed.canvas === "string" && parsed.canvas !== "") {
+        canvasText = parsed.canvas
+        canvasError = ""
+        return
+      }
+    }
+    canvasError = plainError(stderrText, "Could not render the preview.")
   }
 
   function stopPendingPortraitPreview() {
@@ -891,6 +997,10 @@ Item {
     samples = parsed.samples instanceof Array ? parsed.samples : []
     portraitFont = Number(parsed.portraitFont) || 8
     portraitLine = Number(parsed.portraitLine) || 11.2
+    thumbFont = Number(parsed.thumbFont) || 5
+    thumbLine = Number(parsed.thumbLine) || 7
+    thumbWidth = Number(parsed.thumbWidth) || 28
+    thumbHeight = Number(parsed.thumbHeight) || 28
     previewPortraitFont = Number(parsed.previewPortraitFont) || 6
     previewPortraitLine = Number(parsed.previewPortraitLine) || 8.4
     custom = parsed.custom instanceof Array ? parsed.custom : []
@@ -963,6 +1073,7 @@ Item {
     if (secondsField.field) secondsField.field.value = interval
     if (!hasLocalSize && !resizing && !sizeProcess.running && pendingSizePayload === "") adoptPanelSize(parsed.panelSize)
     adopting = false
+    if (opened) scheduleCanvasPreview()
     return true
   }
 
@@ -1624,6 +1735,11 @@ Item {
     onTriggered: root.runPortraitPreview(root.newAuthorImage)
   }
   Timer {
+    id: canvasPreviewTimer
+    interval: 250
+    onTriggered: root.runCanvasPreview()
+  }
+  Timer {
     id: savedTimer
     interval: 2200
     onTriggered: { if (root.notice === "Saved") root.notice = "" }
@@ -1677,6 +1793,58 @@ Item {
               previewProc.exitStatus = 2
               previewProc.streamsLeft = 0
               root.settlePortraitPreviewProcess(previewProc)
+            }
+          })
+        }
+      }
+    }
+  }
+
+  Component {
+    id: canvasPreviewProcessComponent
+    Process {
+      id: canvasProc
+      property int requestId: 0
+      property bool cancelled: false
+      property bool processExited: false
+      property bool settled: false
+      property int exitStatus: 0
+      property string stdoutText: ""
+      property string stderrText: ""
+      property int streamsLeft: 2
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          canvasProc.stdoutText = String(text || "")
+          canvasProc.streamsLeft--
+          root.settleCanvasPreview(canvasProc)
+        }
+      }
+      stderr: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          canvasProc.stderrText = String(text || "")
+          canvasProc.streamsLeft--
+          root.settleCanvasPreview(canvasProc)
+        }
+      }
+      onExited: function(code) {
+        canvasProc.exitStatus = code
+        canvasProc.processExited = true
+        root.settleCanvasPreview(canvasProc)
+      }
+      onRunningChanged: {
+        if (canvasProc.cancelled && canvasProc.running) {
+          canvasProc.running = false
+          return
+        }
+        if (!canvasProc.running && !canvasProc.processExited && !canvasProc.settled) {
+          Qt.callLater(function() {
+            if (canvasProc && !canvasProc.running && !canvasProc.processExited && !canvasProc.settled) {
+              canvasProc.processExited = true
+              canvasProc.exitStatus = 2
+              canvasProc.streamsLeft = 0
+              root.settleCanvasPreview(canvasProc)
             }
           })
         }
@@ -2036,118 +2204,88 @@ Item {
             width: scroller.width
             spacing: Style.space(12)
 
-            Row {
+            Column {
               id: headerRow
               width: parent.width
-              spacing: Style.space(14)
+              spacing: Style.space(12)
 
-              Item {
-                id: portraitSlot
-                visible: root.hasPortrait
-                width: visible ? portraitText.implicitWidth : 0
-                height: visible ? portraitText.implicitHeight : 0
-                opacity: root.portraitFullyVisible(portraitSlot.mapToItem(scroller.contentItem, 0, 0).y, portraitSlot.height, scroller.contentY, scroller.height) ? 1 : 0
-                Text {
-                  id: portraitText
-                  text: root.preview ? root.preview.portrait : ""
-                  color: root.ink
-                  font.family: Style.font.family
-                  font.pixelSize: root.portraitFont
-                  lineHeightMode: Text.FixedHeight
-                  lineHeight: root.portraitLine
-                  wrapMode: Text.NoWrap
-                }
-              }
-
-              Column {
-                id: headerTextColumn
-                width: Math.max(0, parent.width - (portraitSlot.visible && portraitSlot.width > 0 ? portraitSlot.width + Style.space(14) : 0))
-                spacing: Style.space(6)
-
-                Row {
-                  width: parent.width
-                  spacing: Style.space(8)
-                  Column {
-                    width: parent.width - previewButton.implicitWidth - Style.space(8)
-                    spacing: Style.space(2)
-                    Text {
-                      text: "Omastoic"
-                      color: root.ink
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.heading
-                      font.bold: true
-                    }
-                    Text {
-                      text: "Screensaver"
-                      color: root.quiet
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.bodySmall
-                    }
-                  }
-                  RingButton {
-                    id: previewButton
-                    label: "Preview"
-                    onActivated: {
-                      root.confirmRemoveAuthor = ""
-                      root.clearRotationNotice()
-                      root.error = ""
-                      root.errorScope = ""
-                      root.clearValidationState()
-                      root.authorListHint = ""
-                      root.notice = "Opening preview…"
-                      previewProcess.command = root.preview && root.preview.id
-                        ? [root.command, "preview", "--quote", root.preview.id]
-                        : [root.command, "preview"]
-                      previewProcess.running = true
-                    }
-                  }
-                }
-
-                Item {
-                  id: quoteSlot
-                  width: parent.width
-                  height: Math.ceil(Style.font.body * 1.35) * 3
-                  clip: true
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                Column {
+                  width: parent.width - previewButton.implicitWidth - Style.space(8)
+                  spacing: Style.space(2)
                   Text {
-                    id: quotePreviewText
-                    width: parent.width
-                    anchors.verticalCenter: quoteSlot.verticalCenter
-                    text: root.preview ? (root.preview.text !== "" ? root.preview.text : "No quotes yet.") : "Pick at least one author."
+                    text: "Omastoic"
                     color: root.ink
                     font.family: Style.font.family
-                    font.pixelSize: Style.font.body
-                    lineHeightMode: Text.FixedHeight
-                    lineHeight: Math.ceil(Style.font.body * 1.35)
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 3
-                    elide: Text.ElideRight
+                    font.pixelSize: Style.font.heading
+                    font.bold: true
                   }
-                }
-                Item {
-                  id: citationSlot
-                  width: parent.width
-                  height: Math.ceil(Style.font.bodySmall * 1.35)
-                  clip: true
                   Text {
-                    id: citationPreviewText
-                    width: parent.width
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.preview ? (root.preview.citation !== "" ? (root.authorDisplayName(root.preview) + ", " + root.preview.citation) : root.authorDisplayName(root.preview)) : ""
+                    text: "Screensaver"
                     color: root.quiet
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
-                    maximumLineCount: 1
-                    elide: Text.ElideRight
                   }
                 }
-                Text {
-                  width: parent.width
-                  text: root.intervalApplied ? ("Every " + root.interval + " seconds") : "A new quote each time the screensaver starts"
-                  color: root.quiet
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
+                RingButton {
+                  id: previewButton
+                  label: "Preview"
+                  onActivated: {
+                    root.confirmRemoveAuthor = ""
+                    root.clearRotationNotice()
+                    root.error = ""
+                    root.errorScope = ""
+                    root.clearValidationState()
+                    root.authorListHint = ""
+                    root.notice = "Opening preview…"
+                    previewProcess.command = root.preview && root.preview.id
+                      ? [root.command, "preview", "--quote", root.preview.id]
+                      : [root.command, "preview"]
+                    previewProcess.running = true
+                  }
                 }
+              }
+
+              Item {
+                id: canvasSlot
+                objectName: "canvasSlot"
+                width: parent.width
+                height: Style.space(168)
+                clip: true
+                opacity: root.portraitFullyVisible(canvasSlot.mapToItem(scroller.contentItem, 0, 0).y, canvasSlot.height, scroller.contentY, scroller.height) ? 1 : 0
+                Accessible.role: Accessible.StaticText
+                Accessible.name: "Screensaver preview"
+                Text {
+                  id: canvasPreview
+                  objectName: "canvasPreview"
+                  x: Math.max(0, (canvasSlot.width - implicitWidth * scale) / 2)
+                  y: Math.max(0, (canvasSlot.height - implicitHeight * scale) / 2)
+                  text: root.canvasPreviewText
+                  color: root.canvasPreviewColor
+                  font.family: Style.font.family
+                  font.pixelSize: 12
+                  wrapMode: Text.NoWrap
+                  scale: {
+                    var pad = Style.space(8)
+                    var availW = Math.max(1, canvasSlot.width - pad)
+                    var availH = Math.max(1, canvasSlot.height - pad)
+                    var w = Math.max(1, implicitWidth)
+                    var h = Math.max(1, implicitHeight)
+                    return Math.min(1, availW / w, availH / h)
+                  }
+                  transformOrigin: Item.TopLeft
+                }
+              }
+
+              Text {
+                width: parent.width
+                text: root.intervalApplied ? ("Every " + root.interval + " seconds") : "A new quote each time the screensaver starts"
+                color: root.quiet
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
               }
             }
 
@@ -2247,9 +2385,27 @@ Item {
                       Accessible.ignored: true
                     }
                   }
+                  Item {
+                    id: authorThumbSlot
+                    objectName: "authorThumb"
+                    width: root.thumbWidth
+                    height: root.thumbHeight
+                    anchors.verticalCenter: parent.verticalCenter
+                    Text {
+                      anchors.centerIn: parent
+                      text: String(authorRow.modelData.thumb || "")
+                      color: root.ink
+                      font.family: Style.font.family
+                      font.pixelSize: root.thumbFont
+                      lineHeightMode: Text.FixedHeight
+                      lineHeight: root.thumbLine
+                      wrapMode: Text.NoWrap
+                      Accessible.ignored: true
+                    }
+                  }
                   Column {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: Math.max(0, parent.width - Style.space(32) - (customActions.visible ? customActions.implicitWidth : 0))
+                    width: Math.max(0, parent.width - Style.space(16) - authorThumbSlot.width - (customActions.visible ? customActions.implicitWidth : 0) - Style.space(8) * (customActions.visible ? 3 : 2))
                     Text {
                       id: authorNameText
                       width: parent.width

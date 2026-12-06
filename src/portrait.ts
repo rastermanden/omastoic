@@ -74,6 +74,9 @@ export const BRAILLE_LINE_EM = 1699 / 1000;
 export const HEADER_SLOT_PX = 88;
 export const HEADER_FONT_PX = 8;
 export const PREVIEW_FONT_PX = 6;
+export const ROW_THUMB_COLS = 8;
+export const ROW_THUMB_ROWS = 4;
+export const ROW_THUMB_FONT_PX = 5;
 
 /**
  * Cell count for a fixed legible font so the block fills the header slot.
@@ -133,6 +136,36 @@ export function previewPortraitLayout(fontPx = PREVIEW_FONT_PX): {
     width: cols * cellWidth,
     height: rows * cellHeight,
   };
+}
+
+/** Fixed cell grid for the author-row thumbnail, so every row stays the same height. */
+export function rowThumbLayout(fontPx = ROW_THUMB_FONT_PX): {
+  fontPx: number;
+  cols: number;
+  rows: number;
+  cellWidth: number;
+  cellHeight: number;
+  width: number;
+  height: number;
+} {
+  const cellWidth = fontPx * BRAILLE_ADVANCE_EM;
+  const cellHeight = cellWidth * 2;
+  return {
+    fontPx,
+    cols: ROW_THUMB_COLS,
+    rows: ROW_THUMB_ROWS,
+    cellWidth,
+    cellHeight,
+    width: ROW_THUMB_COLS * cellWidth,
+    height: ROW_THUMB_ROWS * cellHeight,
+  };
+}
+
+/** Missing art is a blank block of the same size, so the row height does not change. */
+export function rowThumb(art: string): string {
+  const layout = rowThumbLayout();
+  const scaled = portraitDownscale(art, layout.rows, layout.cols);
+  return padPortrait(scaled || "\u2800", layout.rows, layout.cols);
 }
 
 /** Format 34x20 braille art for proportional Qt Text by replacing ASCII spaces with U+2800. */
