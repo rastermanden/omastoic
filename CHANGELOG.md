@@ -8,6 +8,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- The settings panel header shows the screensaver canvas for the current grid,
+  scaled to fit, and updates when the author selection changes. Each author row
+  shows a small braille thumbnail. (#111)
+
 ### Fixed
 
 - The release preflight scanner assembles the `sudo` and `pkexec` words in its

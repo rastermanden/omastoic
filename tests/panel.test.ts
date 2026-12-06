@@ -1,9 +1,9 @@
 import { test, expect } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { root, sandbox } from "./sandbox.ts";
-import { headerPortraitLayout, PORTRAIT_COLS, PORTRAIT_ROWS, previewPortraitLayout } from "../src/portrait.ts";
+import { headerPortraitLayout, PORTRAIT_COLS, PORTRAIT_ROWS, previewPortraitLayout, ROW_THUMB_COLS, ROW_THUMB_ROWS } from "../src/portrait.ts";
 
 type Sandbox = ReturnType<typeof sandbox>;
 
@@ -184,9 +184,121 @@ test("panel state includes a cited sample, the backend, and no writes", async ()
     expect(grid(marcus.portrait)).toEqual({ rows: layout.rows, cols: layout.cols });
     expect(grid(seneca.portrait)).toEqual({ rows: layout.rows, cols: layout.cols });
     expect(marcus.portrait).not.toBe(seneca.portrait);
+    expect(grid(marcus.thumb)).toEqual({ rows: ROW_THUMB_ROWS, cols: ROW_THUMB_COLS });
+    expect(grid(seneca.thumb)).toEqual({ rows: ROW_THUMB_ROWS, cols: ROW_THUMB_COLS });
+    expect(marcus.thumb).not.toBe(seneca.thumb);
+    expect(marcus.thumb).toMatch(/[\u2801-\u28ff]/);
+    expect(state.thumbFont).toBe(5);
+    expect(state.thumbWidth).toBeGreaterThan(0);
+    expect(state.thumbHeight).toBe(state.thumbWidth);
     expect(["native", "terminal", "missing"]).toContain(state.backend);
     expect(typeof state.intervalApplied).toBe("boolean");
     expect(state.custom).toEqual([]);
+  } finally { s.cleanup(); }
+});
+
+function bundledQuotes(): string[][] {
+  return readFileSync(join(root, "data/quotes.tsv"), "utf8")
+    .split("\n")
+    .filter((line) => line.trim() && !line.startsWith("#"))
+    .map((line) => line.split("\t"));
+}
+
+function quoteId(index: number): string {
+  return `q${String(index + 1).padStart(2, "0")}`;
+}
+
+test("panel preview-canvas matches show for the live grid and does not write", async () => {
+  const s = sandbox();
+  try {
+    const quotes = bundledQuotes();
+    const marcusIndex = quotes.findIndex((row) => row[0] === "marcus");
+    const senecaIndex = quotes.findIndex((row) => row[0] === "seneca");
+    const marcusCitation = quotes[marcusIndex]?.[1] ?? "";
+    const senecaCitation = quotes[senecaIndex]?.[1] ?? "";
+    expect(marcusCitation).not.toBe("");
+    expect(senecaCitation).not.toBe("");
+    expect((await s.cli([
+      "config",
+      "--authors", "marcus",
+      "--quotes", `marcus=${quoteId(marcusIndex)}`,
+      "--quotes", `seneca=${quoteId(senecaIndex)}`,
+    ])).code).toBe(0);
+    const configBefore = readFileSync(settingsPath(s), "utf8");
+    const stateBefore = existsSync(s.state) ? readdirSync(s.state) : [];
+
+    const sized = await s.cli(["panel", "preview-canvas", JSON.stringify({ cols: 40, rows: 12 })]);
+    expect(sized.code).toBe(0);
+    expect(sized.stderr).toBe("");
+    const sizedBody = JSON.parse(sized.stdout);
+    const shown = await s.cli(["show", "--cols", "40", "--rows", "12"]);
+    expect(shown.code).toBe(0);
+    expect(sizedBody.canvas).toBe(shown.stdout.replace(/\n$/, ""));
+    expect(sizedBody.canvas).toContain(marcusCitation);
+    expect(sizedBody.cols).toBe(40);
+    expect(sizedBody.rows).toBe(12);
+
+    const live = await s.cli(["panel", "preview-canvas", "{}"]);
+    expect(live.code).toBe(0);
+    expect(live.stderr).toBe("");
+    const liveBody = JSON.parse(live.stdout);
+    const liveShown = await s.cli(["show", "--cols", String(liveBody.cols), "--rows", String(liveBody.rows)]);
+    expect(liveShown.code).toBe(0);
+    expect(liveBody.canvas).toBe(liveShown.stdout.replace(/\n$/, ""));
+    expect(liveBody.canvas).toContain(marcusCitation);
+
+    const other = await s.cli(["panel", "preview-canvas", JSON.stringify({ cols: 40, rows: 12, authors: ["seneca"] })]);
+    expect(other.code).toBe(0);
+    const otherBody = JSON.parse(other.stdout);
+    expect(otherBody.canvas).toContain(senecaCitation);
+    expect(otherBody.canvas).not.toBe(sizedBody.canvas);
+
+    const child = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "panel", "preview-canvas"], {
+      cwd: root,
+      env: s.env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    child.stdin.write(JSON.stringify({ cols: 40, rows: 12 }));
+    child.stdin.end();
+    const [stdinOut, stdinErr, stdinCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(stdinCode).toBe(0);
+    expect(stdinErr).toBe("");
+    expect(JSON.parse(stdinOut).canvas).toBe(sizedBody.canvas);
+
+    const bad = await s.cli(["panel", "preview-canvas", "{"]);
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain("preview-canvas");
+    const badAuthors = await s.cli(["panel", "preview-canvas", JSON.stringify({ authors: ["Nope"] })]);
+    expect(badAuthors.code).toBe(1);
+    expect(badAuthors.stderr).toContain("authors");
+
+    expect(readFileSync(settingsPath(s), "utf8")).toBe(configBefore);
+    expect(existsSync(s.state) ? readdirSync(s.state) : []).toEqual(stateBefore);
+    expect(existsSync(join(s.state, "recent.json"))).toBe(false);
+    expect(existsSync(join(s.state, "cell.json"))).toBe(false);
+    expect(s.log()).toBe("");
+  } finally { s.cleanup(); }
+});
+
+test("panel state pads a missing portrait to the author-row thumbnail grid", async () => {
+  const s = sandbox();
+  try {
+    s.put(join(s.config, "omastoic/authors.tsv"), "blank\tBlank Author\n");
+    s.put(join(s.config, "omastoic/quotes.tsv"), "blank\tNote\tWords.\n");
+    const state = stateOf(await s.cli(["panel", "state"]));
+    const blank = state.samples.find((sample: { slug: string }) => sample.slug === "blank");
+    expect(blank).toBeTruthy();
+    const lines = String(blank.thumb).split("\n");
+    expect(lines).toHaveLength(ROW_THUMB_ROWS);
+    expect(lines.every((line) => [...line].length === ROW_THUMB_COLS)).toBe(true);
+    expect(blank.thumb).not.toMatch(/[\u2801-\u28ff]/);
+    expect(existsSync(settingsPath(s))).toBe(false);
   } finally { s.cleanup(); }
 });
 

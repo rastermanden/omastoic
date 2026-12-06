@@ -22,6 +22,11 @@ with its own idea of the format.
    reach a state that `omastoic config` would refuse. QML never parses or
    writes `config.json` itself.
 
+   `omastoic panel preview-canvas` prints the same text as `omastoic show` for
+   the live grid, as JSON, and writes nothing. The header calls it again when
+   the author selection changes, before that selection is saved. `panel state`
+   includes a fixed braille thumbnail for each author row.
+
 2. **`ui/Panel.qml`, a `panel`-kind entry point.** The manifest gains
    `kinds: ["service", "panel"]` and `entryPoints.panel`. The host loads it on
    demand and injects `shell`, `manifest` (with `__sourceDir`), `open(payload)`

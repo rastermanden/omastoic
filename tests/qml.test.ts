@@ -43,19 +43,19 @@ test("the panel changes settings only through the CLI bridge", () => {
   expect(source).toContain("stdinEnabled: true");
 });
 
-test("the settings panel applies changes itself and shows the quote", () => {
+test("the settings panel applies changes itself and shows the screensaver canvas", () => {
   const source = panel();
   expect(source).toContain('text: "Omastoic"');
   expect(source).toContain('label: "Preview"');
-  expect(source).toContain("id: quoteSlot");
-  expect(source).toContain("height: Math.ceil(Style.font.body * 1.35) * 3");
-  expect(source).toContain("id: citationSlot");
-  expect(source).toContain("anchors.verticalCenter: quoteSlot.verticalCenter");
+  expect(source).toContain('objectName: "canvasSlot"');
+  expect(source).toContain("height: Style.space(168)");
+  expect(source).toContain('"panel", "preview-canvas"');
   expect(source).toContain("elide: Text.ElideRight");
   expect(source).not.toContain("fontSizeMode");
   expect(source).toContain("lineHeightMode: Text.FixedHeight");
-  expect(source).toContain("font.pixelSize: root.portraitFont");
-  expect(source).toContain("lineHeight: root.portraitLine");
+  expect(source).toContain("font.pixelSize: root.thumbFont");
+  expect(source).toContain("lineHeight: root.thumbLine");
+  expect(source).toContain('objectName: "authorThumb"');
   expect(source).toContain("portraitFont = Number(parsed.portraitFont)");
   expect(source).toContain("previewPortraitFont = Number(parsed.previewPortraitFont)");
   expect(source).toContain("font.pixelSize: root.previewPortraitFont");
@@ -1343,7 +1343,7 @@ Item {
       }
     }
 
-    function test_preview_button_right_aligned_with_and_without_portrait() {
+    function test_preview_button_stays_right_aligned_when_the_canvas_changes() {
       panel.opened = true
       panel.saving = false
       panel.notice = ""
@@ -1356,7 +1356,7 @@ Item {
         intervalApplied: true,
         custom: [],
         samples: [
-          { slug: "marcus", name: "Marcus Aurelius", dates: "AD 121 – 180", custom: false, portrait: "⣿\n⣿\n⣿\n⣿\n⣿\n⣿\n⣿", citation: "II.1", text: "Begin." },
+          { slug: "marcus", name: "Marcus Aurelius", dates: "AD 121 – 180", custom: false, portrait: "⣿", citation: "II.1", text: "Begin." },
           { slug: "noportrait", name: "No Portrait", dates: "", custom: true, portrait: "", citation: "Note 1", text: "Plain words." },
         ],
       }))
@@ -1369,18 +1369,86 @@ Item {
       var previewBtn = findOne(panel, function(item) { return item.label === "Preview" && item.visible })
       verify(scroller !== null && previewBtn !== null)
 
-      // With portrait: Preview button aligns with the right edge of the header content.
-      compare(panel.hasPortrait, true)
-      var rightWithPortrait = previewBtn.mapToItem(scroller, 0, 0).x + previewBtn.width
-      verify(Math.abs(rightWithPortrait - scroller.width) <= 1)
-
-      // Without portrait: select only the portraitless author; Preview stays right-aligned at the exact same right edge.
-      panel.selectedAuthors = ["noportrait"]
+      panel.canvasText = "MARCUS\nBegin."
       wait(20)
-      compare(panel.hasPortrait, false)
-      var rightWithoutPortrait = previewBtn.mapToItem(scroller, 0, 0).x + previewBtn.width
-      verify(Math.abs(rightWithoutPortrait - scroller.width) <= 1)
-      verify(Math.abs(rightWithoutPortrait - rightWithPortrait) <= 1)
+      var rightShort = previewBtn.mapToItem(scroller, 0, 0).x + previewBtn.width
+      verify(Math.abs(rightShort - scroller.width) <= 1)
+
+      panel.canvasText = "a wide screensaver line that must stay inside the fixed slot\n".repeat(12)
+      wait(20)
+      var rightLong = previewBtn.mapToItem(scroller, 0, 0).x + previewBtn.width
+      verify(Math.abs(rightLong - scroller.width) <= 1)
+      verify(Math.abs(rightLong - rightShort) <= 1)
+    }
+
+    function test_header_shows_the_show_canvas_and_every_row_has_a_thumb() {
+      panel.opened = true
+      panel.cancelCanvasPreview()
+      panel.canvasText = ""
+      panel.canvasError = ""
+      var marcusThumb = "⣿\n⣿\n⣿\n⣿"
+      var senecaThumb = "⣶\n⣶\n⣶\n⣶"
+      compare(panel.adoptState(JSON.stringify({
+        settings: { authors: ["marcus"], interval: 60 },
+        thumbFont: 5,
+        thumbLine: 7,
+        thumbWidth: 28,
+        thumbHeight: 28,
+        intervalApplied: true,
+        custom: [],
+        samples: [
+          { slug: "marcus", name: "Marcus Aurelius", dates: "AD 121 – 180", custom: false, thumb: marcusThumb, citation: "II.1", text: "Begin." },
+          { slug: "seneca", name: "Seneca", dates: "c. 4 BC – AD 65", custom: false, thumb: senecaThumb, citation: "Letters 1", text: "Claim." },
+        ],
+      })), true)
+      tryVerify(function() { return panel.activeCanvasProcess !== null }, 2000)
+      var proc = panel.activeCanvasProcess
+      compare(proc.command[1], "panel")
+      compare(proc.command[2], "preview-canvas")
+      compare(JSON.parse(proc.command[3]).authors, undefined)
+
+      var scroller = findOne(panel, function(item) {
+        return item.hasOwnProperty("contentY") && item.hasOwnProperty("flickableDirection")
+      })
+      var slot = findOne(panel, function(item) { return item.objectName === "canvasSlot" })
+      var marcus = findOne(panel, function(item) {
+        return item.Accessible && item.Accessible.role === Accessible.CheckBox && item.Accessible.name === "Marcus Aurelius"
+      })
+      var seneca = findOne(panel, function(item) {
+        return item.Accessible && item.Accessible.role === Accessible.CheckBox && item.Accessible.name === "Seneca"
+      })
+      verify(scroller !== null && slot !== null && marcus !== null && seneca !== null)
+      var rowY = marcus.mapToItem(scroller, 0, 0).y
+      var slotHeight = slot.height
+
+      var canvas = "MARCUS AURELIUS\nBegin."
+      completeProcess(proc, 0, JSON.stringify({ canvas: canvas, cols: 40, rows: 12 }), "", false)
+      wait(20)
+      var canvasText = findOne(panel, function(item) { return item.objectName === "canvasPreview" })
+      verify(canvasText !== null)
+      compare(canvasText.text, canvas)
+      compare(canvasText.color, panel.ink)
+      compare(slot.height, slotHeight)
+
+      var thumbs = findAll(panel, function(item) { return item.objectName === "authorThumb" })
+      compare(thumbs.length, 2)
+      compare(thumbs[0].width, 28)
+      compare(thumbs[1].width, thumbs[0].width)
+      compare(thumbs[1].height, thumbs[0].height)
+      var thumbX = thumbs[0].mapToItem(scroller, 0, 0).x
+      verify(Math.abs(thumbs[1].mapToItem(scroller, 0, 0).x - thumbX) <= 1)
+      compare(marcus.height, seneca.height)
+
+      panel.selectedAuthors = ["seneca"]
+      tryVerify(function() { return panel.activeCanvasProcess !== null && panel.activeCanvasProcess.command[2] === "preview-canvas" }, 2000)
+      var next = panel.activeCanvasProcess
+      compare(JSON.parse(next.command[3]).authors.join(","), "seneca")
+      completeProcess(next, 0, JSON.stringify({ canvas: "SENECA\nClaim.", cols: 40, rows: 12 }), "", false)
+      wait(20)
+      compare(canvasText.text, "SENECA\nClaim.")
+      compare(slot.height, slotHeight)
+      verify(Math.abs(marcus.mapToItem(scroller, 0, 0).y - rowY) <= 1)
+      panel.cancelCanvasPreview()
     }
 
     function findProcessFor(subcommand) {
@@ -4082,7 +4150,7 @@ Item {
     }
     const combined = `${run.stdout.toString()}\n${run.stderr.toString()}`;
     expect(run.exitCode, combined).toBe(0);
-    expect(combined, combined).toContain("25 passed, 0 failed");
+    expect(combined, combined).toContain("26 passed, 0 failed");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -4324,7 +4392,7 @@ import QtTest
 Item {
   id: harness
   width: 1200
-  height: 900
+  height: 1100
 
   PanelUnderTest {
     id: panel
@@ -4537,7 +4605,7 @@ Item {
       verify(Math.abs(card.height - (heightBeforeBL + 40)) <= 2)
 
       // 5. Drag far inward past minimum: clamps to 400 x 320 and content fits with no overflow.
-      dragHandle(cornerRight, -500, -500)
+      dragHandle(cornerRight, -800, -800)
       compare(card.width, 400)
       compare(card.height, 320)
       compare(content.width, scroller.width)

@@ -466,7 +466,7 @@ async function probeCellFromOpenTerminal(): Promise<Cell | null> {
  * The grid the screensaver will get, in cells. Prefers a live tty readout from
  * an open screensaver; otherwise the smallest monitor using a measured cell.
  */
-export async function screensaverSize(): Promise<CanvasSize> {
+export async function screensaverSize(options?: { remember?: boolean }): Promise<CanvasSize> {
   const cached = await loadCachedCell();
   let live: LiveProbe[] = [];
   let monitors: Monitor[] = [];
@@ -484,7 +484,8 @@ export async function screensaverSize(): Promise<CanvasSize> {
   }
 
   const size = canvasSizeFrom(live, monitors, cached, probed);
-  if (size.source === "probe" || live.some((probe) => !isPlaceholderGrid(probe.grid) && probe.pixels && cellFromPixels(probe.pixels, probe.grid))) await rememberCell(size.cell);
+  const remember = options?.remember !== false;
+  if (remember && (size.source === "probe" || live.some((probe) => !isPlaceholderGrid(probe.grid) && probe.pixels && cellFromPixels(probe.pixels, probe.grid)))) await rememberCell(size.cell);
   return size;
 }
 
